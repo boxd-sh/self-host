@@ -857,6 +857,24 @@ Workers keep machine disks and their swap file on the data disk
 - Check disk space on every worker regularly. Nothing in the installed
   cluster alerts on it.
 
+### Creates or wakes fail with "Cannot allocate memory (os error 12)"
+
+The worker's journal shows `Blockd backend error: Cannot start a queue
+thread: Cannot allocate memory (os error 12)`. A wake through `exec` fails
+with `wake timed out: VM ... still hibernated`, `machines.wake` with
+`couldn't wake that machine`. Free RAM and disk don't matter here: every
+running machine holds one io_uring ring per disk queue (`min(vCPUs, 8)`), and
+they all count against one memory lock limit of the `boxd` user.
+
+- **Confirm:** on the worker,
+  `grep -i locked /proc/$(pgrep -xo boxd-worker)/limits`. `8388608` (8 MiB)
+  allows about 78 queues for all its machines together.
+- **Fix:** apply with this installer version or later: it sets
+  `LimitMEMLOCK=infinity` for `boxd-worker` and raises the limit of the
+  running processes, with no restart. On an older install,
+  `for p in $(pgrep -u boxd); do sudo prlimit --memlock=unlimited:unlimited --pid $p; done`
+  does the same until the next restart of `boxd-worker`.
+
 ### A worker is short of memory
 
 - **Confirm:** on the worker, `free -g` and `swapon --show`. Heavy swap use

@@ -423,6 +423,34 @@
     mode: "0644"
   notify: reload systemd
 
+# Linux 6.17 charges every io_uring's rings (about 104 KiB each) to the `boxd` user's locked_vm
+# against RLIMIT_MEMLOCK, one sum for all its processes, and boxd-vmm has no CAP_IPC_LOCK to
+# skip it. A machine on the storage engine holds one ring per disk queue (min(vCPUs, 8)), so
+# systemd's 8 MiB default stops a worker at about 78 queues for all its machines together:
+# past that, creates and wakes fail with "Blockd backend error: Cannot start a queue thread:
+# Cannot allocate memory (os error 12)" (a wake through exec shows as "wake timed out: VM ...
+# still hibernated"). The pool and its VMMs inherit the worker's limit.
+- name: Lift the memory lock limit of boxd-worker and the VMMs it spawns
+  copy:
+    content: |
+      [Service]
+      LimitMEMLOCK=infinity
+    dest: /etc/systemd/system/boxd-worker.service.d/memlock.conf
+    mode: "0644"
+  notify: reload systemd
+
+# The drop-in applies at the worker's next start. Raise it now on the running worker, pool and
+# VMMs too (prlimit needs no restart), so an apply fixes a worker that already hit the limit.
+- name: Lift the memory lock limit of the running boxd processes
+  shell: |
+    for p in $(pgrep -u boxd); do
+      if grep -q '^Max locked memory *unlimited *unlimited' /proc/$p/limits 2>/dev/null; then continue; fi
+      prlimit --memlock=unlimited:unlimited --pid "$p" 2>/dev/null && echo "raised $p"
+    done
+    true
+  register: boxd_memlock_live
+  changed_when: "'raised' in boxd_memlock_live.stdout"
+
 # The relay for private services ([[worker.private_services]]): its own unit and user, no
 # capabilities, so it outlives worker restarts and holds none of the worker's privilege. The
 # worker writes its state to /run/boxd/relay/state.json and reads its status file. Installed only
