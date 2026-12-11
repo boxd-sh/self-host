@@ -58,4 +58,5 @@ resource "google_compute_forwarding_rule" "edge" {
   backend_service       = google_compute_region_backend_service.edge[each.key].id
   network               = local.internal ? local.network_link : null
   subnetwork            = local.internal ? local.subnet_link : null
+  allow_global_access   = local.internal ? true : null
 }

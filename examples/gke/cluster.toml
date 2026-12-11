@@ -68,7 +68,8 @@ contact_email = "ops@example.com"
 # "create": the installer creates a GKE Standard cluster (VPC-native, private
 # nodes behind Cloud NAT, the Regular channel with node upgrades held by a
 # maintenance exclusion, Secrets encrypted with a Cloud KMS key). Or bring a
-# Standard cluster of yours (legacy dataplane, GKE 1.28.4 or later):
+# Standard cluster of yours (GKE 1.28.4 or later, legacy dataplane or
+# Dataplane V2, same-project VPC or Shared VPC):
 # cluster = "projects/my-gcp-project/locations/europe-west4/clusters/platform"
 cluster = "create"
 # boxd's namespace. Pod Security there is set to privileged (workers and
@@ -113,6 +114,12 @@ services_cidr = "172.24.0.0/20"
 # Cloud Logging of workloads, Managed Service for Prometheus scraping every
 # boxd role, and a Cloud Monitoring dashboard. false turns all three off.
 observability = true
+# Connect to GKE's IAM-gated DNS control-plane endpoint (*.gke.goog) instead
+# of the IP endpoint (with cluster = "create", enables external traffic on it).
+# dns_endpoint = true
+# Create boxd's four VPC firewall rules in the VPC's project (the host project
+# on Shared VPC). Set false if your networking team manages VPC firewalls.
+# manage_firewalls = false
 # ClickHouse for the console's usage graphs (each machine's CPU, memory and disk
 # over time), as the metrics node on the other targets: one pod on the system
 # pool, its data on a pd-ssd disk of analytics_disk_gb, fixed once created.

@@ -276,10 +276,13 @@ own kubeconfig and never touches yours.
   `constraints/compute.requireShieldedVm`, `validate` says so: set
   `host_kernel = "stock"` ([Host kernel](REFERENCE.md#host-kernel-and-secure-boot)).
 - **Your own cluster** (`cluster = "projects/…/clusters/…"`): GKE Standard
-  (not Autopilot), 1.28.4 or later, the legacy dataplane (not Dataplane V2),
-  VPC-native, nodes in `10.0.0.0/8`, and Managed Service for Prometheus on
-  unless you set `observability = false`. You need to reach its control
-  plane from where you run the installer. `validate` checks all of it and
+  (not Autopilot), 1.28.4 or later, VPC-native (legacy dataplane or
+  Dataplane V2; same-project VPC or Shared VPC), nodes in `10.0.0.0/8`, and
+  Managed Service for Prometheus on unless you set `observability = false`.
+  You need to reach its control plane from where you run the installer (set
+  `dns_endpoint = true` to use GKE's IAM-gated DNS endpoint). On Shared VPC,
+  set `manage_firewalls = false` if your networking team manages host-project
+  firewall rules outside the installer. `validate` checks the cluster and
   says what to change.
 
 ### 3. Secrets for GKE
