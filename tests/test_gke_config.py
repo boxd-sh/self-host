@@ -330,8 +330,6 @@ class ExistingCluster(unittest.TestCase):
         cases = [
             (cluster_json(autopilot={"enabled": True}), "Autopilot"),
             (cluster_json(currentMasterVersion="1.28.3-gke.1"), "boxd needs 1.28.4 or later"),
-            (cluster_json(networkConfig={**cluster_json()["networkConfig"],
-                                         "datapathProvider": "ADVANCED_DATAPATH"}), "Dataplane V2"),
             (cluster_json(ipAllocationPolicy={"useIpAliases": False}), "not VPC-native"),
             (cluster_json(locations=["europe-west4-b"]), "europe-west4-a is not one of"),
             (cluster_json(networkConfig={"network": "projects/host/global/networks/shared"}), "Shared VPC"),

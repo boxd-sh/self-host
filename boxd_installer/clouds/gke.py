@@ -547,9 +547,8 @@ def existing_cluster_problems(cfg, c: dict, network: dict, subnet: dict) -> tupl
                     "pools). Upgrade the control plane first")
     nc = c.get("networkConfig") or {}
     if nc.get("datapathProvider") == "ADVANCED_DATAPATH":
-        errs.append(f"{name} runs Dataplane V2, which boxd is not tested with (its eBPF sits "
-                    "beside boxd's own TC programs on the workers). Use a cluster on the "
-                    "legacy dataplane")
+        warns.append(f"{name} runs Dataplane V2 (experimental: Cilium eBPF runs alongside "
+                     "boxd's own TC programs on the workers)")
     ip = c.get("ipAllocationPolicy") or {}
     if not ip.get("useIpAliases"):
         errs.append(f"{name} is not VPC-native (alias IPs): boxd needs a VPC-native cluster")
