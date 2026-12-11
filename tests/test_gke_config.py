@@ -332,7 +332,6 @@ class ExistingCluster(unittest.TestCase):
             (cluster_json(currentMasterVersion="1.28.3-gke.1"), "boxd needs 1.28.4 or later"),
             (cluster_json(ipAllocationPolicy={"useIpAliases": False}), "not VPC-native"),
             (cluster_json(locations=["europe-west4-b"]), "europe-west4-a is not one of"),
-            (cluster_json(networkConfig={"network": "projects/host/global/networks/shared"}), "Shared VPC"),
             (cluster_json(monitoringConfig={}), "Managed Service for Prometheus off"),
             (cluster_json(ipAllocationPolicy={"useIpAliases": True,
                                               "clusterIpv4CidrBlock": "10.120.0.0/14"}),
@@ -341,6 +340,19 @@ class ExistingCluster(unittest.TestCase):
         for c, text in cases:
             errs, _ = self.problems(c)
             self.assertTrue(any(text in e for e in errs), (text, errs))
+
+    def test_dataplane_v2_and_shared_vpc_allowed(self):
+        dpv2 = cluster_json(networkConfig={**cluster_json()["networkConfig"],
+                                           "datapathProvider": "ADVANCED_DATAPATH"})
+        self.assertEqual(self.problems(dpv2), ([], []))
+        shared = cluster_json(networkConfig={
+            "network": "projects/host-proj/global/networks/shared",
+            "subnetwork": "projects/host-proj/regions/europe-west4/subnetworks/shared-nodes",
+            "datapathProvider": "ADVANCED_DATAPATH",
+        })
+        self.assertEqual(self.problems(shared), ([], []))
+        errs, _ = self.problems(shared, subnet={**SUBNET, "privateIpGoogleAccess": False})
+        self.assertIn("--project host-proj", errs[0])
 
     def test_subnet_and_mtu(self):
         errs, _ = self.problems(subnet={**SUBNET, "ipCidrRange": "172.18.0.0/20"})
@@ -387,6 +399,28 @@ class ExistingCluster(unittest.TestCase):
         self.assertEqual(facts, {"vpc_mtu": 1500})
         self.assertIn("--region=europe-west4", calls[-1])
         self.assertTrue(all(c[0] == "gcloud" for c in calls))
+
+    def test_live_checks_shared_vpc_describes_in_host_project(self):
+        calls = []
+        shared = cluster_json(networkConfig={
+            "network": "projects/host-proj/global/networks/shared",
+            "subnetwork": "projects/host-proj/regions/europe-west4/subnetworks/shared-nodes",
+            "datapathProvider": "ADVANCED_DATAPATH",
+        })
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[1:4] == ["container", "clusters", "describe"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(shared), "")
+            if cmd[1:4] == ["compute", "networks", "describe"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"mtu": 8896}), "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(SUBNET), "")
+        with mock.patch.object(gke, "run", fake_run):
+            errs, warns, facts = gke.live_checks(config.Config(existing_doc(host_kernel="stock")))
+        self.assertEqual((errs, warns, facts), ([], [], {"vpc_mtu": 8896}))
+        self.assertIn("--project=my-gcp-project", calls[0])
+        self.assertIn("--project=host-proj", calls[1])
+        self.assertIn("--project=host-proj", calls[2])
 
     def test_stock_kernel_skips_the_policy(self):
         with mock.patch.object(gke, "run") as run:
@@ -461,6 +495,16 @@ class Tfvars(unittest.TestCase):
         doc = gke_doc()
         doc["gke"]["pools"]["worker"]["nodes"] = 1
         self.assertEqual(gke.tfvars(config.Config(doc), FakeState(), live_workers=3)["worker_nodes"], 3)
+
+    def test_dns_endpoint_and_manage_firewalls(self):
+        for k in ("dns_endpoint", "manage_firewalls"):
+            errs = []
+            gke.validate(gke_doc(**{k: "yes"}), errs)
+            self.assertTrue(any(f"[gke].{k} must be true or false" in e for e in errs), (k, errs))
+        v = gke.tfvars(config.Config(existing_doc(dns_endpoint=True, manage_firewalls=False)),
+                       FakeState(), facts={"vpc_mtu": 8896})
+        self.assertTrue(v["dns_endpoint"])
+        self.assertFalse(v["manage_firewalls"])
 
     def test_existing_internal_stock(self):
         doc = existing_doc(ingress="internal", host_kernel="stock", observability=False)

@@ -74,6 +74,14 @@ resource "google_container_cluster" "boxd" {
     enable_private_nodes    = true
     enable_private_endpoint = false
   }
+  dynamic "control_plane_endpoints_config" {
+    for_each = var.dns_endpoint ? [1] : []
+    content {
+      dns_endpoint_config {
+        allow_external_traffic = true
+      }
+    }
+  }
   master_authorized_networks_config {
     dynamic "cidr_blocks" {
       for_each = var.admin_cidrs

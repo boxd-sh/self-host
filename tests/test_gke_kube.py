@@ -567,3 +567,13 @@ class WaitForFile(unittest.TestCase):
                 mock.patch.object(kube, "log"):
             kube.wait_for_file(object(), "boxd-worker-0", "worker", "/etc/boxd-src/worker-0.toml", "x")
         w.assert_called_once()
+
+class Connect(unittest.TestCase):
+    def test_dns_endpoint_flag(self):
+        tf_out = {"gke": {"name": "platform", "location": "europe-west4-a"}}
+        with mock.patch.object(kube, "run", return_value=ok()) as run:
+            kube.connect(config.Config(gke_doc()), tf_out)
+        self.assertNotIn("--dns-endpoint", run.call_args.args[0])
+        with mock.patch.object(kube, "run", return_value=ok()) as run:
+            kube.connect(config.Config(gke_doc(dns_endpoint=True)), tf_out)
+        self.assertIn("--dns-endpoint", run.call_args.args[0])

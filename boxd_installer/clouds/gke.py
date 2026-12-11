@@ -52,7 +52,7 @@ GCP_MOVED = {"zone": "[gke] zones", "vpc_cidr": "[gke] vpc_cidr",
              "interface": "nothing (GKE's Ubuntu nodes name it ens4)"}
 KEYS = {"cluster", "namespace", "zones", "admin_cidrs", "host_kernel", "ingress",
         "internal_ips", "vpc_cidr", "pods_cidr", "services_cidr", "observability",
-        "analytics", "analytics_disk_gb", "dns_endpoint",
+        "analytics", "analytics_disk_gb", "dns_endpoint", "manage_firewalls",
         "control_replicas", "pools"}
 CREATE_ONLY = ("admin_cidrs", "vpc_cidr", "pods_cidr", "services_cidr")
 POOLS = ("system", "edge", "worker")
@@ -97,6 +97,7 @@ def settings(doc: dict) -> dict:
     s = {"namespace": "boxd", "host_kernel": "boxd", "ingress": "public",
          "observability": True, "control_replicas": 3, "internal_ips": [],
          "analytics": True, "analytics_disk_gb": 100, "dns_endpoint": False,
+         "manage_firewalls": True,
          "pods_cidr": DEFAULT_PODS, "services_cidr": DEFAULT_SERVICES,
          **{k: v for k, v in g.items() if k != "pools"}}
     s["zones"] = zones
@@ -278,6 +279,8 @@ def validate(doc: dict, errs: list[str]) -> None:
         errs.append("[gke].observability must be true or false")
     if not isinstance(s["dns_endpoint"], bool):
         errs.append("[gke].dns_endpoint must be true or false")
+    if not isinstance(s["manage_firewalls"], bool):
+        errs.append("[gke].manage_firewalls must be true or false")
     control = s["control_replicas"]
     if not _pos_int(control):
         errs.append(f"[gke].control_replicas must be 1 or 3, got {control!r}")
@@ -532,6 +535,12 @@ def _ar_registry(doc: dict) -> bool:
     host = registry(doc).split("/")[0]
     return host.endswith("-docker.pkg.dev") or host.endswith("gcr.io")
 
+def _resource_project(path: str, default: str) -> str:
+    """Project of a GCP resource path (`projects/<p>/...` or full URL),
+    falling back to `default` for short names."""
+    m = re.search(r"(?:^|/)projects/([^/]+)/", path or "")
+    return m.group(1) if m else default
+
 def existing_cluster_problems(cfg, c: dict, network: dict, subnet: dict) -> tuple[list[str], list[str]]:
     """What stops boxd on an existing cluster (`gcloud container clusters
     describe`, its network and subnet as `gcloud compute ... describe` give
@@ -548,9 +557,6 @@ def existing_cluster_problems(cfg, c: dict, network: dict, subnet: dict) -> tupl
                     f"{'.'.join(map(str, MIN_VERSION))} or later (nested virtualization in node "
                     "pools). Upgrade the control plane first")
     nc = c.get("networkConfig") or {}
-    if nc.get("datapathProvider") == "ADVANCED_DATAPATH":
-        warns.append(f"{name} runs Dataplane V2 (experimental: Cilium eBPF runs alongside "
-                     "boxd's own TC programs on the workers)")
     ip = c.get("ipAllocationPolicy") or {}
     if not ip.get("useIpAliases"):
         errs.append(f"{name} is not VPC-native (alias IPs): boxd needs a VPC-native cluster")
@@ -560,10 +566,10 @@ def existing_cluster_problems(cfg, c: dict, network: dict, subnet: dict) -> tupl
         if locations and z not in locations:
             errs.append(f"[gke].zones: {z} is not one of {name}'s node locations "
                         f"({', '.join(locations)}); add it to the cluster or pick from those")
-    netpath = nc.get("network") or ""
-    if netpath.startswith("projects/") and netpath.split("/")[1] != cfg.cloud.get("project"):
-        errs.append(f"{name}'s network {netpath} is in another project (Shared VPC), which the "
-                    "installer does not support yet")
+    netpath = nc.get("network") or c.get("network") or ""
+    subpath = nc.get("subnetwork") or c.get("subnetwork") or ""
+    proj = cfg.cloud.get("project", "")
+    sub_proj = _resource_project(subpath, _resource_project(netpath, proj))
     pool = _net_or_none(cfg.network.get("pool"))
     node_cidr = _net_or_none(subnet.get("ipCidrRange"))
     if node_cidr and not node_cidr.subnet_of(PRIVATE_NET):
@@ -584,10 +590,11 @@ def existing_cluster_problems(cfg, c: dict, network: dict, subnet: dict) -> tupl
         warns.append(f"{name}'s VPC MTU is {mtu}: guests get an MTU of {guest_mtu(mtu)} (Geneve "
                      "takes 50 bytes). A VPC MTU of 8896 gives them their own 1500")
     if _ar_registry(cfg.doc) and not subnet.get("privateIpGoogleAccess"):
+        proj_flag = f" --project {sub_proj}" if sub_proj and sub_proj != proj else ""
         errs.append(f"{name}'s node subnet {subnet.get('name', '')} has Private Google Access off, "
                     f"and boxd's images come from {registry(cfg.doc).split('/')[0]}: turn it on "
                     f"(gcloud compute networks subnets update {subnet.get('name', '<subnet>')} "
-                    f"--region {region} --enable-private-ip-google-access)")
+                    f"--region {region}{proj_flag} --enable-private-ip-google-access)")
     if s["observability"] and not ((c.get("monitoringConfig") or {})
                                    .get("managedPrometheusConfig") or {}).get("enabled"):
         errs.append(f"[gke].observability is on, but {name} has Managed Service for Prometheus "
@@ -643,13 +650,15 @@ def live_checks(cfg) -> tuple[list[str], list[str], dict]:
         nc = c.get("networkConfig") or {}
         netpath = nc.get("network") or c.get("network") or ""
         subpath = nc.get("subnetwork") or c.get("subnetwork") or ""
+        net_proj = _resource_project(netpath, proj)
+        sub_proj = _resource_project(subpath, net_proj)
         network = _gcloud_json(["compute", "networks", "describe", netpath.rsplit("/", 1)[-1],
-                                f"--project={proj}"], f"the network {netpath}")
+                                f"--project={net_proj}"], f"the network {netpath}")
         sub_region = subpath.split("/regions/")[1].split("/")[0] if "/regions/" in subpath \
             else cfg.cloud["region"]
         subnet = _gcloud_json(["compute", "networks", "subnets", "describe",
                                subpath.rsplit("/", 1)[-1], f"--region={sub_region}",
-                               f"--project={proj}"], f"the subnet {subpath}")
+                               f"--project={sub_proj}"], f"the subnet {subpath}")
         e, w = existing_cluster_problems(cfg, c, network, subnet)
         errs += e
         warns += w
@@ -764,6 +773,8 @@ def tfvars(cfg, state, live_workers: int | None = None, facts: dict | None = Non
         "edge_tcp_ports": edge_tcp_ports(cfg.doc),
         "edge_source_ranges": ["0.0.0.0/0"] if s["ingress"] == "public" else list(RFC1918),
         "observability": s["observability"],
+        "dns_endpoint": s["dns_endpoint"],
+        "manage_firewalls": s["manage_firewalls"],
         # The Cloud Monitoring dashboard terraform creates ("" = none).
         "dashboard_json": _dashboard(cfg, s, parsed[2] or cfg.name) if s["observability"] else "",
         "enable_backups": cfg.cloud.get("auto_backups", True),
