@@ -93,6 +93,18 @@ variable "edge_tcp_ports" { type = list(string) }
 variable "edge_source_ranges" { type = list(string) }
 
 variable "observability" { type = bool }
+# Enable external traffic on GKE's IAM-gated DNS control-plane endpoint (*.gke.goog).
+variable "dns_endpoint" {
+  type    = bool
+  default = false
+}
+# Create boxd's four VPC firewall rules in the VPC's project (the host project
+# on Shared VPC). Set false when a networking team manages VPC firewalls outside
+# this installer.
+variable "manage_firewalls" {
+  type    = bool
+  default = true
+}
 # The Cloud Monitoring dashboard (gke_dashboard.py); "" makes none.
 variable "dashboard_json" {
   type    = string

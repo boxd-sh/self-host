@@ -10,7 +10,14 @@ locals {
   cluster_name     = local.create ? google_container_cluster.boxd[0].name : var.existing_cluster_name
   cluster_location = local.create ? google_container_cluster.boxd[0].location : var.existing_cluster_location
 
-  existing     = local.create ? null : data.google_container_cluster.existing[0]
+  existing            = local.create ? null : data.google_container_cluster.existing[0]
+  existing_subnetwork = local.create ? "" : local.existing.subnetwork
+  # On Shared VPC, the existing cluster's subnetwork names the host project
+  # (projects/<host>/regions/<r>/subnetworks/<s>); otherwise it's var.project.
+  network_project = local.create ? var.project : try(
+    regex("projects/([^/]+)/", local.existing_subnetwork)[0],
+    var.project,
+  )
   network_link = local.create ? google_compute_network.vpc[0].self_link : data.google_compute_subnetwork.existing[0].network
   subnet_link  = local.create ? google_compute_subnetwork.nodes[0].self_link : data.google_compute_subnetwork.existing[0].self_link
 
@@ -118,9 +125,10 @@ data "google_container_cluster" "existing" {
 }
 
 data "google_compute_subnetwork" "existing" {
-  count  = local.create ? 0 : 1
-  name   = reverse(split("/", data.google_container_cluster.existing[0].subnetwork))[0]
-  region = var.region
+  count   = local.create ? 0 : 1
+  project = local.network_project
+  name    = reverse(split("/", local.existing_subnetwork))[0]
+  region  = var.region
 }
 
 # ------------------------------------------------------- service accounts
@@ -156,8 +164,31 @@ resource "google_project_iam_member" "nodes" {
 }
 
 # --------------------------------------------------------------- firewall
+# VPC firewall rules live in the VPC's project (the host project on Shared VPC).
+# With manage_firewalls = false, none are made here (for Shared VPC setups where
+# a networking team manages host-project firewalls centrally). The moved blocks
+# keep existing clusters' rules in place when count was added.
+
+moved {
+  from = google_compute_firewall.edge_ingress
+  to   = google_compute_firewall.edge_ingress[0]
+}
+moved {
+  from = google_compute_firewall.edge_health_checks
+  to   = google_compute_firewall.edge_health_checks[0]
+}
+moved {
+  from = google_compute_firewall.between_pools
+  to   = google_compute_firewall.between_pools[0]
+}
+moved {
+  from = google_compute_firewall.pods_to_hosts
+  to   = google_compute_firewall.pods_to_hosts[0]
+}
 
 resource "google_compute_firewall" "edge_ingress" {
+  count         = var.manage_firewalls ? 1 : 0
+  project       = local.network_project
   name          = "${var.cluster_name}-edge-ingress"
   network       = local.network_link
   source_ranges = var.edge_source_ranges
@@ -173,6 +204,8 @@ resource "google_compute_firewall" "edge_ingress" {
 }
 
 resource "google_compute_firewall" "edge_health_checks" {
+  count         = var.manage_firewalls ? 1 : 0
+  project       = local.network_project
   name          = "${var.cluster_name}-edge-health-checks"
   network       = local.network_link
   source_ranges = local.health_check_ranges
@@ -184,6 +217,8 @@ resource "google_compute_firewall" "edge_health_checks" {
 }
 
 resource "google_compute_firewall" "between_pools" {
+  count       = var.manage_firewalls ? 1 : 0
+  project     = local.network_project
   name        = "${var.cluster_name}-between-pools"
   network     = local.network_link
   source_tags = values(local.tags)
@@ -204,6 +239,8 @@ resource "google_compute_firewall" "between_pools" {
 # Control and the console run on the pod network and dial the host-network
 # roles (Raft, the proxy's API 9443).
 resource "google_compute_firewall" "pods_to_hosts" {
+  count         = var.manage_firewalls ? 1 : 0
+  project       = local.network_project
   name          = "${var.cluster_name}-pods-to-hosts"
   network       = local.network_link
   source_ranges = [local.pods_cidr]

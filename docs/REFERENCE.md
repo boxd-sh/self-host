@@ -680,7 +680,12 @@ Then `./boxd-install validate` and `apply`. Only the console gets `[oidc]`.
 It needs outbound HTTPS to the provider (the NAT gateway or Cloud NAT
 provides it; a provider on your premises needs a route from the VPC) and a
 correct clock, since ID tokens are valid for minutes. The clouds' time
-service keeps the nodes' clocks right.
+service keeps the nodes' clocks right. For an internal-only issuer that
+doesn't answer the operator's machine, `validate` warns instead of failing;
+set `[oidc] ca_cert` when it uses a private CA. On GKE, `boxd-console` runs
+on the `system` pool's pod network, so that pod range needs DNS and outbound
+HTTPS to the issuer's discovery document, `jwks_uri` and `token_endpoint`
+(while users' browsers reach `authorization_endpoint`).
 
 **The first sign-in.** The first person to sign in to a new cluster owns its
 org ([Users, orgs, sign-in](#users-orgs-sign-in)). Set `bootstrap_admin` to
@@ -1041,6 +1046,8 @@ nameserver of the zone (`ns1` … `nsN`).
 | `ingress` | `"public"` | `"public"` or `"internal"`: [Internal ingress](#internal-ingress) |
 | `internal_ips` | any free address | `internal` only: one address per edge, in the nodes' subnet |
 | `observability` | `true` | [Observability on GKE](#observability-on-gke) |
+| `dns_endpoint` | `false` | use GKE's IAM-gated DNS control-plane endpoint (`--dns-endpoint` on `get-credentials`; with `create`, enables external traffic on it) |
+| `manage_firewalls` | `true` | create boxd's four VPC firewall rules in the VPC's project (the host project on Shared VPC). Set `false` when a networking team manages host-project firewalls centrally |
 | `analytics` | `true` | ClickHouse in the cluster for the console's usage graphs: [Usage graphs on GKE](#usage-graphs-on-gke) |
 | `analytics_disk_gb` | `100` | ClickHouse's pd-ssd disk; fixed once it exists |
 | `[gke.pools.system]` | `e2-standard-4`, a multiple of the zone count holding every control replica | `machine_type`, `nodes`. At least `control_replicas` nodes (one replica per node), a multiple of the zone count |
@@ -1071,12 +1078,18 @@ pool over it (16 without a key that lifts the limit).
 `validate` and `apply` check each of these and say what to change:
 
 - **GKE Standard** (Autopilot can't run privileged host-network workers with
-  nested virtualization), **1.28.4 or later**, **VPC-native**, on the
-  **legacy dataplane** (Dataplane V2 is refused: untested next to boxd's own
-  eBPF programs).
+  nested virtualization), **1.28.4 or later**, **VPC-native**, on either the
+  **legacy dataplane** or **Dataplane V2** (Dataplane V2 requires a boxd
+  release with bridge `boxd0`, `4525a4db` or later).
 - **Nodes in `10.0.0.0/8`**, and the node subnet, pod and service ranges
-  clear of `[network] pool`. In the same project (no Shared VPC yet), in
-  `[gcp].region`, with every `[gke] zones` entry among its node locations.
+  clear of `[network] pool`. In `[gcp].project` (same-project VPC or **Shared
+  VPC** service project), in `[gcp].region`, with every `[gke] zones` entry
+  among its node locations. On Shared VPC, the installer reads the network
+  and subnet from the host project (needs `compute.networks.get` and
+  `compute.subnetworks.get` there), attaches internal load balancers to the
+  host subnet (`roles/compute.networkUser`), and creates boxd's four firewall
+  rules in the host project (`roles/compute.securityAdmin`) unless
+  `manage_firewalls = false`.
 - **Private Google Access** on the node subnet while images come from
   Artifact Registry.
 - **Managed Service for Prometheus** on, unless `observability = false`.
@@ -1119,18 +1132,21 @@ nodes, no L2. Geneve takes 50 bytes, so a VPC MTU of 8896 (what `create`
 makes) leaves guests their own 1500. On your cluster, the installer sets the
 guests' MTU from the VPC's: 1460 gives 1410, 1500 gives 1450.
 
-Firewall rules the installer adds: the edges' public ports (TCP 53, 80, 443,
+Firewall rules the installer adds (in the VPC's project — the host project on
+Shared VPC — unless `manage_firewalls = false`): the edges' public ports (TCP 53, 80, 443,
 9443, 10000-30000, 40000-60000; UDP 53) from the internet (or, internal, from
 RFC 1918 ranges); Google's health checkers to the edges; between boxd's pools
 UDP 6081 and TCP 7000-7002 (Raft), 7100, 8000, 9010 (the worker's gRPC, also
 live migration) and 9101-9105 (metrics); and the pod range to the edges and
-workers on those TCP ports and 9443.
+workers on those TCP ports and 9443. The pools carry network tags
+`<cluster>-system`, `<cluster>-edge` and `<cluster>-worker`.
 
 ### Internal ingress
 
 `ingress = "internal"` puts each edge behind an internal passthrough load
-balancer, with an address in the nodes' subnet (`internal_ips` pins them),
-for clients on your VPN or interconnect. Public CAs can't validate a zone
+balancer with global access enabled, using an address in the nodes' subnet
+(`internal_ips` pins them), for clients across regions on your Shared VPC,
+NCC Mesh, VPN or interconnect. Public CAs can't validate a zone
 served only inside the VPC, so it needs `[acme] ca = "local"`
 ([TLS from your own CA](#tls-from-your-own-ca)). `apply` prints the
 conditional forwarder to set up on your resolvers: the zone → the edges'
@@ -1287,7 +1303,8 @@ while it is off.
 - GKE nodes have no swap, so workers don't overcommit memory beyond their
   RAM; size the worker type for the machines it holds. Under node memory
   pressure the kubelet evicts pods, and a worker's machines go with it.
-- Shared VPC, Dataplane V2 and Autopilot are not supported.
+- Autopilot is not supported (Standard clusters with either legacy dataplane
+  or Dataplane V2 are supported, including Shared VPC service projects).
 - `[[worker.private_services]]` is not supported (the relay needs a systemd unit on
   the worker host).
 

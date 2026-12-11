@@ -160,8 +160,77 @@ run "existing" {
     error_message = "in your cluster every boxd pool is tainted"
   }
   assert {
-    condition     = one(google_compute_firewall.pods_to_hosts.source_ranges) == "172.30.0.0/16"
+    condition     = one(google_compute_firewall.pods_to_hosts[0].source_ranges) == "172.30.0.0/16"
     error_message = "the pod range reaches the host-network roles"
+  }
+  assert {
+    condition     = google_compute_firewall.pods_to_hosts[0].project == "tftest"
+    error_message = "same-project cluster: firewalls go in the cluster's project"
+  }
+}
+
+run "shared_vpc" {
+  command = apply
+  override_data {
+    target = data.google_container_cluster.existing
+    values = {
+      subnetwork      = "projects/host-proj/regions/europe-west4/subnetworks/shared-nodes"
+      release_channel = [{ channel = "REGULAR" }]
+      ip_allocation_policy = [{
+        cluster_ipv4_cidr_block  = "172.30.0.0/16"
+        services_ipv4_cidr_block = "172.31.0.0/20"
+      }]
+    }
+  }
+  override_data {
+    target = data.google_compute_subnetwork.existing
+    values = {
+      ip_cidr_range = "10.80.0.0/20"
+      network       = "https://www.googleapis.com/compute/v1/projects/host-proj/global/networks/shared"
+      self_link     = "https://www.googleapis.com/compute/v1/projects/host-proj/regions/europe-west4/subnetworks/shared-nodes"
+    }
+  }
+  variables {
+    create_cluster            = false
+    existing_cluster_name     = "platform"
+    existing_cluster_location = "europe-west4"
+    existing_vpc_mtu          = 8896
+    vpc_cidr                  = ""
+    admin_cidrs               = []
+    system_nodes_per_zone     = 1
+    system_tainted            = true
+    ingress                   = "internal"
+    edge_source_ranges        = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    kms_suffix                = ""
+    hold_start                = ""
+  }
+  assert {
+    condition     = google_compute_firewall.edge_ingress[0].project == "host-proj" && google_compute_firewall.pods_to_hosts[0].project == "host-proj"
+    error_message = "Shared VPC: firewall rules are created in the host project"
+  }
+  assert {
+    condition     = google_compute_forwarding_rule.edge["0"].subnetwork == "https://www.googleapis.com/compute/v1/projects/host-proj/regions/europe-west4/subnetworks/shared-nodes"
+    error_message = "Shared VPC internal LB attaches to the host project's subnet"
+  }
+  assert {
+    condition     = google_compute_forwarding_rule.edge["0"].allow_global_access == true
+    error_message = "internal passthrough LB allows global access across regions / NCC Mesh"
+  }
+}
+
+run "no_managed_firewalls_and_dns_endpoint" {
+  command = apply
+  variables {
+    dns_endpoint     = true
+    manage_firewalls = false
+  }
+  assert {
+    condition     = length(google_compute_firewall.edge_ingress) == 0 && length(google_compute_firewall.edge_health_checks) == 0 && length(google_compute_firewall.between_pools) == 0 && length(google_compute_firewall.pods_to_hosts) == 0
+    error_message = "manage_firewalls = false creates no VPC firewall rules"
+  }
+  assert {
+    condition     = google_container_cluster.boxd[0].control_plane_endpoints_config[0].dns_endpoint_config[0].allow_external_traffic == true
+    error_message = "dns_endpoint = true enables external traffic on GKE's IAM-gated DNS endpoint"
   }
 }
 
@@ -177,8 +246,8 @@ run "internal_stock_kernel" {
     dashboard_json     = ""
   }
   assert {
-    condition     = google_compute_forwarding_rule.edge["0"].load_balancing_scheme == "INTERNAL" && google_compute_address.edge["0"].address_type == "INTERNAL"
-    error_message = "internal edges: internal passthrough load balancers"
+    condition     = google_compute_forwarding_rule.edge["0"].load_balancing_scheme == "INTERNAL" && google_compute_address.edge["0"].address_type == "INTERNAL" && google_compute_forwarding_rule.edge["0"].allow_global_access == true
+    error_message = "internal edges: internal passthrough load balancers with global access"
   }
   assert {
     condition     = google_compute_address.edge["0"].address == "10.60.0.250"
