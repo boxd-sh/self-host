@@ -91,9 +91,11 @@ def connect(cfg, tf_out: dict) -> None:
         _kube_dir = tempfile.mkdtemp(prefix="boxd-kube-")
         atexit.register(shutil.rmtree, _kube_dir, True)
     path = os.path.join(_kube_dir, "config")
-    run(["gcloud", "container", "clusters", "get-credentials", g["name"],
-         f"--location={g['location']}", f"--project={cfg.cloud['project']}"],
-        capture=True, quiet=True, env={**os.environ, "KUBECONFIG": path})
+    cmd = ["gcloud", "container", "clusters", "get-credentials", g["name"],
+           f"--location={g['location']}", f"--project={cfg.cloud['project']}"]
+    if gke.settings(cfg.doc)["dns_endpoint"]:
+        cmd.append("--dns-endpoint")
+    run(cmd, capture=True, quiet=True, env={**os.environ, "KUBECONFIG": path})
     _kubeconfig = path
 
 def _ensure(cfg) -> None:

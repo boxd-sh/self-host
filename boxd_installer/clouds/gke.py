@@ -52,7 +52,7 @@ GCP_MOVED = {"zone": "[gke] zones", "vpc_cidr": "[gke] vpc_cidr",
              "interface": "nothing (GKE's Ubuntu nodes name it ens4)"}
 KEYS = {"cluster", "namespace", "zones", "admin_cidrs", "host_kernel", "ingress",
         "internal_ips", "vpc_cidr", "pods_cidr", "services_cidr", "observability",
-    "analytics", "analytics_disk_gb",
+        "analytics", "analytics_disk_gb", "dns_endpoint",
         "control_replicas", "pools"}
 CREATE_ONLY = ("admin_cidrs", "vpc_cidr", "pods_cidr", "services_cidr")
 POOLS = ("system", "edge", "worker")
@@ -96,7 +96,7 @@ def settings(doc: dict) -> dict:
     zones = list(g.get("zones") or [])
     s = {"namespace": "boxd", "host_kernel": "boxd", "ingress": "public",
          "observability": True, "control_replicas": 3, "internal_ips": [],
-         "analytics": True, "analytics_disk_gb": 100,
+         "analytics": True, "analytics_disk_gb": 100, "dns_endpoint": False,
          "pods_cidr": DEFAULT_PODS, "services_cidr": DEFAULT_SERVICES,
          **{k: v for k, v in g.items() if k != "pools"}}
     s["zones"] = zones
@@ -276,6 +276,8 @@ def validate(doc: dict, errs: list[str]) -> None:
                     f"got {d!r}")
     if not isinstance(s["observability"], bool):
         errs.append("[gke].observability must be true or false")
+    if not isinstance(s["dns_endpoint"], bool):
+        errs.append("[gke].dns_endpoint must be true or false")
     control = s["control_replicas"]
     if not _pos_int(control):
         errs.append(f"[gke].control_replicas must be 1 or 3, got {control!r}")
