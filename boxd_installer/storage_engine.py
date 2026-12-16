@@ -200,6 +200,16 @@ def _ctl(cfg, command: str, timeout: int = SWITCH_TIMEOUT) -> str:
             raise _CtlError(command, err)
         time.sleep(10)
 
+def _layer_gc(cfg) -> str:
+    """boxd's layer_gc switch: "on", else "off" (an unset key reads as off)."""
+    try:
+        out = _ctl(cfg, "cluster-config get layer_gc")
+    except _CtlError as e:
+        if "is unset" in e.err:
+            return "off"
+        raise
+    return "on" if out.strip() == "on" else "off"
+
 class _CtlError(InstallError):
     def __init__(self, command: str, err: str):
         super().__init__(f"boxd-ctl {command} failed: {err[-2000:]}")
@@ -224,8 +234,9 @@ def parse_default(out: str) -> tuple[str | None, bool]:
 
 def set_switches(cfg, state, ctx: Context, renderer, push) -> None:
     """After the license is installed: the storage catalog on (never off),
-    the guard written and pushed at once, then hibernation blobs and the
-    default for new machines, each set only when it differs."""
+    the guard written and pushed at once, then hibernation blobs, the bucket
+    GC of layers and the default for new machines, each set only when it
+    differs."""
     if not config.storage_engine_on(cfg.doc):
         return
     catalog = parse_catalog(_ctl(cfg, "cluster storage-catalog"))
@@ -253,6 +264,23 @@ def set_switches(cfg, state, ctx: Context, renderer, push) -> None:
     if have != want:
         _ctl(cfg, f"cluster set-hibernation-blobs {want}")
         log(f"hibernation blobs: {have} -> {want}")
+
+    # boxd's bucket GC of disk layers: the cluster_config switch layer_gc, on only when
+    # cluster.toml says layer_gc = true. A release before it refuses to write the key, which
+    # only matters for an `on`: unset reads as off.
+    want = "on" if cfg.doc["storage_engine"].get("layer_gc") is True else "off"
+    have = _layer_gc(cfg)
+    if have != want:
+        try:
+            _ctl(cfg, f"cluster-config set layer_gc {want}")
+        except _CtlError as e:
+            if "can't be written" in e.err:
+                raise InstallError(
+                    "[storage_engine] layer_gc = true needs a release with boxd's bucket GC of "
+                    "layers, and this one doesn't have it: set [cluster].assets_version to a "
+                    "newer release, or remove layer_gc") from None
+            raise
+        log(f"bucket GC of layers: {have} -> {want}")
 
     want = config.storage_default(cfg.doc)
     stored, inactive = parse_default(_ctl(cfg, "cluster default-vm-storage"))

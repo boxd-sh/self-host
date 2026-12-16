@@ -69,6 +69,13 @@ class Validation(unittest.TestCase):
             with self.subTest(key=key, bad=bad):
                 self.assertIn(want, validate(engine_doc({key: bad})))
 
+    def test_layer_gc_is_true_or_false(self):
+        for ok in (True, False):
+            self.assertEqual(validate(engine_doc({"layer_gc": ok})), "")
+        for bad in ("yes", "on", 1):
+            self.assertIn("[storage_engine].layer_gc must be true or false",
+                          validate(engine_doc({"layer_gc": bad})))
+
     def test_forced_keys_are_refused(self):
         for k in ("backends", "dir", "config", "prefix"):
             with self.subTest(k=k):
@@ -277,6 +284,9 @@ INACTIVE = ("new machines: bucket storage (inactive: no license key with bucket-
             "born on file)\nworkers with the storage engine: worker-2 (bucket)\n")
 IDENTITY = {"kind": "s3", "bucket": "tf-storage", "endpoint": "", "prefix": PREFIX, "auto": True}
 
+GC_GET = "cluster-config get layer_gc"
+GC_UNSET = (1, "", "Error: layer_gc is unset")
+
 class Ctl:
     """boxd-ctl: each command answers from `replies` (a string, a
     (rc, stdout, stderr) tuple, or a list consumed in turn); setting a switch
@@ -284,13 +294,17 @@ class Ctl:
     def __init__(self, **replies):
         self.replies = {"cluster storage-catalog": CATALOG_OFF,
                         "cluster hibernation-blobs": BLOBS.format("off"),
-                        "cluster default-vm-storage": DEFAULT.format("file"), **replies}
+                        "cluster default-vm-storage": DEFAULT.format("file"),
+                        GC_GET: GC_UNSET, **replies}
         self.commands: list[str] = []
 
     def __call__(self, cfg, command, check=True, quiet=False):
         self.commands.append(command)
         if command == "cluster set-storage-catalog on":
             self.replies["cluster storage-catalog"] = CATALOG_ON
+        if command.startswith("cluster-config set layer_gc ") \
+                and command not in self.replies:
+            self.replies[GC_GET] = command.rsplit(" ", 1)[1] + "\n"
         r = self.replies.get(command, "")
         if isinstance(r, list):
             r = r.pop(0) if len(r) > 1 else r[0]
@@ -541,6 +555,41 @@ class Switches(Base):
         ctl = Ctl()
         self.run_switches(ctl, aws_doc())
         self.assertEqual(ctl.commands, [])
+
+    def test_layer_gc_off_by_default_sets_nothing(self):
+        ctl = Ctl()
+        self.run_switches(ctl)
+        self.assertIn(GC_GET, ctl.commands)
+        self.assertFalse([c for c in ctl.commands if c.startswith("cluster-config set")])
+
+    def test_layer_gc_true_turns_it_on_once(self):
+        doc = engine_doc({"layer_gc": True})
+        ctl = Ctl()
+        self.run_switches(ctl, doc)
+        self.assertIn("cluster-config set layer_gc on", ctl.commands)
+        ctl.commands.clear()
+        self.run_switches(ctl, doc)
+        self.assertFalse([c for c in ctl.commands if c.startswith("cluster-config set")])
+
+    def test_removing_the_line_turns_it_off(self):
+        for doc in (engine_doc(), engine_doc({"layer_gc": False})):
+            ctl = Ctl(**{GC_GET: "on\n", "cluster storage-catalog": CATALOG_ON})
+            self.run_switches(ctl, doc)
+            self.assertIn("cluster-config set layer_gc off", ctl.commands)
+
+    def test_layer_gc_on_needs_a_release_with_it(self):
+        refused = (1, "", "Error: status: InvalidArgument, message: \"cluster_config key "
+                   "\\\"layer_gc\\\" can't be written with `cluster-config`; it has its own "
+                   "command or isn't a cluster setting\"")
+        ctl = Ctl(**{"cluster-config set layer_gc on": refused})
+        with self.assertRaisesRegex(InstallError, "needs a release with boxd's bucket GC"):
+            self.run_switches(ctl, engine_doc({"layer_gc": True}))
+
+    def test_layer_gc_read_errors_are_not_taken_for_off(self):
+        ctl = Ctl(**{GC_GET: (1, "", "Error: transport error")})
+        with self.assertRaisesRegex(InstallError, "transport error"):
+            self.run_switches(ctl, engine_doc({"layer_gc": True}))
+        self.assertNotIn("cluster-config set layer_gc on", ctl.commands)
 
 class BucketTemplates(unittest.TestCase):
     def seed(self, fake, storage):

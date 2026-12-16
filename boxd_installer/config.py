@@ -136,6 +136,9 @@ ARCHIVE_STORE_KEYS = ("endpoint", "bucket", "region", "access_key", "secret_key"
 STORAGE_DEFAULTS = ("bucket", "file")
 HIBERNATION_BLOBS = ("uploads", "auto", "off")
 STORAGE_SWITCH_KEYS = {"default_vm_storage": STORAGE_DEFAULTS, "hibernation_blobs": HIBERNATION_BLOBS}
+# true/false switches the installer applies as boxd cluster_config keys: layer_gc, boxd's
+# bucket GC of disk layers (off unless true).
+STORAGE_BOOL_SWITCHES = ("layer_gc",)
 # worker.toml [storage_engine] ("engine") or [storage_engine.bucket] ("bucket"):
 # boxd's StorageEngineConfig / BucketEngineConfig, whose validate checks the
 # same ranges. Each: (table, check, what it must be).
@@ -979,7 +982,7 @@ def _validate_snapshot_archive(doc: dict, errs: list[str]) -> None:
 
 def _validate_storage_engine(doc: dict, errs: list[str]) -> None:
     """[storage_engine] turns boxd's storage engine on for every worker. In
-    cluster.toml: the two switches and the engine's settings. The store goes
+    cluster.toml: the switches and the engine's settings. The store goes
     in the providers config; what the installer sets itself is refused."""
     cloud = _cloud_name(doc)
     if cloud != "metal" and "auto_storage_bucket" in doc.get(cloud, {}) \
@@ -991,12 +994,16 @@ def _validate_storage_engine(doc: dict, errs: list[str]) -> None:
     if not isinstance(t, dict):
         errs.append("[storage_engine] must be a table")
         return
-    allowed = sorted(set(STORAGE_SWITCH_KEYS) | set(STORAGE_ENGINE_SETTINGS))
+    allowed = sorted(set(STORAGE_SWITCH_KEYS) | set(STORAGE_BOOL_SWITCHES)
+                     | set(STORAGE_ENGINE_SETTINGS))
     for k, v in t.items():
         if k in STORAGE_SWITCH_KEYS:
             if v not in STORAGE_SWITCH_KEYS[k]:
                 errs.append(f"[storage_engine].{k} must be one of "
                             f"{', '.join(STORAGE_SWITCH_KEYS[k])}, got {v!r}")
+        elif k in STORAGE_BOOL_SWITCHES:
+            if not isinstance(v, bool):
+                errs.append(f"[storage_engine].{k} must be true or false, got {v!r}")
         elif k in STORAGE_ENGINE_SETTINGS:
             _, ok, what = STORAGE_ENGINE_SETTINGS[k]
             if not ok(v):
