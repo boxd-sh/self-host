@@ -513,12 +513,12 @@ class KubeRenderer(render.Renderer):
         return config.cert_manager_settings(self.cfg.doc)
 
     def cert_manager_objects(self) -> list[dict]:
-        """With [acme] ca = "cert-manager": control's ServiceAccount and its access to the
-        Certificates and Secrets, in a namespace of their own. RBAC can't narrow Secret
-        access by label, so a Role in boxd's namespace would let control read and delete
-        boxd-config: the Role and its binding live in the cert namespace alone, and
-        control has no Secret access in boxd's. The namespace is applied, never pruned
-        (your namespaced Issuer may live there)."""
+        """With [acme] ca = "cert-manager": control's ServiceAccount and its access to
+        cert-manager.io CertificateRequests in the cert namespace alone. Control generates
+        keys and CSRs in memory and reads status.certificate, so it gets ZERO Secret (and
+        zero Certificate) permissions in any namespace — safe even when a namespaced Issuer's
+        signing key or credential Secrets live in cert_namespace. The cert namespace (when
+        separate from boxd's) is applied, never pruned (your namespaced Issuer may live there)."""
         cm = self.cert_manager()
         if cm is None:
             return []
@@ -527,20 +527,21 @@ class KubeRenderer(render.Renderer):
 
         def meta(n: str) -> dict:
             return {**self._meta(n, namespaced=False), "namespace": cns}
-        return [
-            {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": self._meta(name)},
-            {"apiVersion": "v1", "kind": "Namespace",
-             "metadata": {"name": cns, "labels": {**self.labels, CERT_NS_LABEL: "true"}}},
+        objs = [{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": self._meta(name)}]
+        if cns != self.ns:
+            objs.append({"apiVersion": "v1", "kind": "Namespace",
+                         "metadata": {"name": cns,
+                                      "labels": {**self.labels, CERT_NS_LABEL: "true"}}})
+        objs += [
             {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": meta(name),
-             "rules": [{"apiGroups": ["cert-manager.io"], "resources": ["certificates"],
-                        "verbs": ["get", "list", "create", "update", "patch", "delete"]},
-                       {"apiGroups": [""], "resources": ["secrets"],
-                        "verbs": ["get", "list", "delete"]}]},
+             "rules": [{"apiGroups": ["cert-manager.io"], "resources": ["certificaterequests"],
+                        "verbs": ["get", "list", "create", "delete"]}]},
             {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
              "metadata": meta(name),
              "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
              "subjects": [{"kind": "ServiceAccount", "name": name, "namespace": self.ns}]},
         ]
+        return objs
 
     def node_prep_objects(self) -> list[dict]:
         """The DaemonSet that readies a worker node (boxd's node-prep image):

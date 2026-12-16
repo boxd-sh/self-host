@@ -61,9 +61,9 @@ contact_email = "ops@example.com"
 # issuer_name = "corp-ca"
 # issuer_kind = "ClusterIssuer"           # or "Issuer" (in cert_namespace), or your external issuer's kind
 # issuer_group = "cert-manager.io"        # an external issuer's group, e.g. "cas-issuer.jetstack.io"
-# cert_namespace = "boxd-certs"           # default: <namespace>-certs; boxd's Certificates and Secrets
+# cert_namespace = "boxd-certs"           # default: <namespace>-certs; where CertificateRequests go (no Secret access)
 # duration_hours = 720                    # default: the issuer's
-# renew_before_hours = 240                # default: cert-manager's (a third of the lifetime)
+# renew_before_hours = 240                # default: a third of the issued leaf's lifetime
 # set_common_name = false                 # true for issuers that need a subject CN (Vault require_cn)
 
 [license]

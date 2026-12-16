@@ -70,8 +70,10 @@ FILE_TIMEOUT = 300
 REGISTER_TIMEOUT = 300
 GAVE_UP = "registration failed after"
 MONITORING_CRD = "podmonitorings.monitoring.googleapis.com"
+CERT_REQUEST_CRD = "certificaterequests.cert-manager.io"
 CERTIFICATE_CRD = "certificates.cert-manager.io"
-# What boxd-control labels its Certificates and (through spec.secretTemplate) their Secrets with.
+APPROVER_POLICY_CRD = "certificaterequestpolicies.policy.cert-manager.io"
+# What boxd-control labels its CertificateRequests (and legacy Certificates/Secrets) with.
 CONTROL_CERTS = "boxd.sh/managed-by=boxd-control"
 
 _kubeconfig: str | None = None
@@ -679,14 +681,14 @@ def _crd_exists(cfg, crd: str) -> bool:
 
 def cert_manager_preflight(cfg) -> None:
     """[acme] ca = "cert-manager", before control starts on it: cert-manager is installed
-    (its Certificate CRD), and the issuer exists where control's Certificates will name it
-    (a namespaced Issuer in the cert namespace). An issuer that isn't Ready is a warning:
-    control waits for it, and the certificates come once it is."""
+    (its CertificateRequest CRD), and the issuer exists where control's CertificateRequests
+    will name it (a namespaced Issuer in the cert namespace). An issuer that isn't Ready is
+    a warning: control waits for it, and the certificates come once it is."""
     cm = config.cert_manager_settings(cfg.doc)
     cns = cm["cert_namespace"]
-    if not _crd_exists(cfg, CERTIFICATE_CRD):
+    if not _crd_exists(cfg, CERT_REQUEST_CRD):
         raise InstallError(
-            f'[acme] ca = "cert-manager", but the cluster has no {CERTIFICATE_CRD} CRD: '
+            f'[acme] ca = "cert-manager", but the cluster has no {CERT_REQUEST_CRD} CRD: '
             "install cert-manager (https://cert-manager.io/docs/installation/) and your "
             "issuer, then apply again")
     kind, group, name = cm["issuer_kind"], cm["issuer_group"], cm["issuer_name"]
@@ -700,7 +702,8 @@ def cert_manager_preflight(cfg) -> None:
         if "NotFound" in err or "not found" in err or "doesn't have a resource type" in err:
             hint = ("" if cluster_scoped else
                     f" (a namespaced issuer must be in [acme].cert_namespace, {cns}, where "
-                    "boxd's Certificates are; the installer has just created that namespace)")
+                    "boxd's CertificateRequests are submitted; the installer has just created "
+                    "that namespace)")
             raise InstallError(f"[acme].issuer_name: no {kind} {name!r} ({group}){where}{hint}: "
                                "create it, or fix issuer_name / issuer_kind / issuer_group, "
                                "then apply again")
@@ -713,17 +716,16 @@ def cert_manager_preflight(cfg) -> None:
             "issued once it is")
     else:
         log(f"cert-manager: {kind} {name}{where} is Ready")
+    if _crd_exists(cfg, APPROVER_POLICY_CRD):
+        log(f"note: cert-manager approver-policy detected — ensure a CertificateRequestPolicy "
+            f"grants `use` to system:serviceaccount:{namespace(cfg)}:{kube_render.CONTROL_SA} "
+            f"for {kind} {name}")
 
-def cert_manager_cleanup(cfg, namespaces: list[str]) -> None:
-    """Delete boxd-control's Certificates, then their Secrets, in `namespaces`, so
-    cert-manager stops renewing certs nothing uses any more (the cluster left
-    cert-manager, or the cert namespace changed). cert-manager keeps a deleted
-    Certificate's Secret, hence both. Only what control labelled is touched. Raises on a
-    failure, so the namespace stays recorded and the next apply tries again."""
-    if not namespaces or not _crd_exists(cfg, CERTIFICATE_CRD):
+def _delete_labelled_cert_resources(cfg, namespaces: list[str], resources: list[str]) -> None:
+    if not namespaces or not resources:
         return
     for ns in namespaces:
-        for resource in (CERTIFICATE_CRD, "secrets"):
+        for resource in resources:
             res = kubectl(cfg, "delete", resource, "-l", CONTROL_CERTS, "--ignore-not-found",
                           ns=ns, check=False)
             if res.returncode != 0:
@@ -734,10 +736,33 @@ def cert_manager_cleanup(cfg, namespaces: list[str]) -> None:
             if gone:
                 log(f"cert-manager cleanup in {ns}: {len(gone)} {resource} deleted")
 
+def cert_manager_cleanup_legacy(cfg, namespaces: list[str]) -> None:
+    """One-time migration cleanup in active cert namespaces after boxd-control rolls out
+    onto CertificateRequests: delete any legacy Certificates (first, so cert-manager stops
+    renewing them) and Secrets labelled boxd.sh/managed-by=boxd-control, without touching
+    live CertificateRequests."""
+    if not namespaces or not _crd_exists(cfg, CERTIFICATE_CRD):
+        return
+    _delete_labelled_cert_resources(cfg, namespaces, [CERTIFICATE_CRD, "secrets"])
+
+def cert_manager_cleanup(cfg, namespaces: list[str]) -> None:
+    """Delete boxd-control's CertificateRequests (and any legacy Certificates, then Secrets)
+    in `namespaces`, when the cluster leaves cert-manager, changes cert_namespace, or tears
+    down. Only what control labelled is touched. Raises on a failure, so the namespace stays
+    recorded and the next apply tries again."""
+    if not namespaces:
+        return
+    resources = []
+    if _crd_exists(cfg, CERT_REQUEST_CRD):
+        resources.append(CERT_REQUEST_CRD)
+    if _crd_exists(cfg, CERTIFICATE_CRD):
+        resources += [CERTIFICATE_CRD, "secrets"]
+    _delete_labelled_cert_resources(cfg, namespaces, resources)
+
 def stale_cert_namespaces(cfg, state) -> list[str]:
-    """Cert namespaces whose Certificates nothing manages any more: the one the last deploy
-    recorded, when the cluster left cert-manager or moved to another (and boxd's own
-    namespace when it left, should a Certificate have landed there)."""
+    """Cert namespaces whose CertificateRequests nothing manages any more: the one the last
+    deploy recorded, when the cluster left cert-manager or moved to another (and boxd's own
+    namespace when it left, should an object have landed there)."""
     prev = (state.data.get("gke") or {}).get("cert_namespace") if state else None
     if not prev:
         return []
@@ -791,6 +816,10 @@ def deploy(cfg, r, state, out_dir: str, tf_out: dict) -> None:
     cluster.sync_config(cfg)
     # Control runs the new [acme] now, so it no longer keeps these.
     cert_manager_cleanup(cfg, stale_cert_namespaces(cfg, state))
+    if cfg.acme_ca == "cert-manager":
+        # Upgrading from the old Certificate+Secret design: drop legacy objects without
+        # touching live CertificateRequests.
+        cert_manager_cleanup_legacy(cfg, [config.cert_manager_settings(cfg.doc)["cert_namespace"]])
 
     console = r.console_objects(hashes["console"], downloads=downloads)
     apply(cfg, console, out_dir, "console")

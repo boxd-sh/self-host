@@ -678,8 +678,8 @@ def _validate_worker_and_services(doc: dict, cloud: str, mod, errs: list[str]) -
 
 def cert_manager_settings(doc: dict) -> dict:
     """[acme] of ca = "cert-manager" with its defaults: the issuer
-    (a ClusterIssuer of cert-manager.io unless set) and the namespace the
-    Certificates and their Secrets live in (<[gke].namespace>-certs)."""
+    (a ClusterIssuer of cert-manager.io unless set) and the namespace
+    boxd-control submits CertificateRequests in (<[gke].namespace>-certs)."""
     a = doc.get("acme") or {}
     ns = (doc.get("gke") or {}).get("namespace", "boxd")
     return {"issuer_name": a.get("issuer_name"),
@@ -717,15 +717,10 @@ def _validate_cert_manager(doc: dict, errs: list[str]) -> None:
         errs.append(f"[acme].issuer_kind must be your external issuer's kind (e.g. "
                     f'"GoogleCASClusterIssuer"), got {kind!r}')
     cns = cm["cert_namespace"]
-    gke_ns = (doc.get("gke") or {}).get("namespace", "boxd")
     if not (isinstance(cns, str) and K8S_NAMESPACE_RE.fullmatch(cns)) or \
             str(cns).startswith("kube-"):
         errs.append(f"[acme].cert_namespace must be a Kubernetes namespace name (lowercase "
                     f"letters, digits, dashes; not kube-*), got {cns!r}")
-    elif cns == gke_ns:
-        errs.append(f"[acme].cert_namespace can't be [gke].namespace ({gke_ns}): boxd-control "
-                    "may read and delete every Secret in the cert namespace, so it gets one of "
-                    "its own")
     hours = {}
     for k in ("duration_hours", "renew_before_hours"):
         v = cm[k]

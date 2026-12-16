@@ -1020,45 +1020,58 @@ issuer_name = "corp-ca"
 
 | Key | Default | |
 |---|---|---|
-| `issuer_name` | required | the issuer boxd's `Certificate`s name |
-| `issuer_kind` | `"ClusterIssuer"` | `"ClusterIssuer"` or `"Issuer"` for `cert-manager.io`; an external issuer's kind otherwise (`"GoogleCASClusterIssuer"`) |
+| `issuer_name` | required | the issuer boxd's `CertificateRequest`s name |
+| `issuer_kind` | `"ClusterIssuer"` | `"ClusterIssuer"` or `"Issuer"` for `cert-manager.io`; an external issuer's kind otherwise (`"GoogleCASClusterIssuer"`, `"GoogleCASIssuer"`, `"AWSPCAClusterIssuer"`, `"AWSPCAIssuer"`) |
 | `issuer_group` | `"cert-manager.io"` | an external issuer's API group (`"cas-issuer.jetstack.io"`) |
-| `cert_namespace` | `"<[gke].namespace>-certs"` | where boxd's `Certificate`s and their `Secret`s live; not boxd's own namespace |
-| `duration_hours` | the issuer's | `spec.duration` of each certificate |
-| `renew_before_hours` | cert-manager's (a third of the lifetime) | `spec.renewBefore`; less than `duration_hours` |
-| `set_common_name` | `false` | also put the name in the subject CN, for issuers that refuse a CSR without one (Vault PKI with `require_cn`, some AD CS and Venafi templates). Names over 64 bytes are then refused |
+| `cert_namespace` | `"<[gke].namespace>-certs"` | the namespace `boxd-control` submits `CertificateRequest`s in (for a namespaced issuer, this must be the issuer's namespace) |
+| `duration_hours` | the issuer's | `spec.duration` requested on each `CertificateRequest` |
+| `renew_before_hours` | a third of the issued leaf's lifetime | how long before expiry `boxd-control` submits a renewal `CertificateRequest`; must be less than `duration_hours` |
+| `set_common_name` | `false` | also put the name in the CSR's subject CN, for issuers that refuse a CSR without one (Vault PKI with `require_cn`, some AD CS and Venafi templates). Names over 64 bytes are then refused |
 
 **What the issuer must allow.** `<zone>`, `*.<zone>` (the console, the API,
 every machine's default name) and `*.<machine>.<zone>` (each machine with a
-named proxy: `api.<machine>.<zone>`), each as the certificate's only DNS name.
+named proxy: `api.<machine>.<zone>`), each as the certificate's only DNS name,
+with ECDSA P-256 keys (`digital signature` and `server auth` usages).
 Wildcards are required. Each certificate has one name, so an issuer that
 limits SANs per request is fine.
 
-**How it works.** `boxd-control` (its leader) creates one `Certificate` per
-name in `cert_namespace`, named `boxd-cert-<hash>`, labelled
-`boxd.sh/managed-by=boxd-control` and annotated `boxd.sh/domain=<name>`; the
-same label and annotation go on the `Secret` through `spec.secretTemplate`.
-Every minute it lists both (two API calls) and stores a certificate in the
-cluster's state when the `Secret` holds new bytes: the first issuance, each
-renewal cert-manager makes, a manual rotation. The proxies pick it up within
-seconds. A machine that gets a named proxy is asked for at once; its HTTPS
-works once the issuer has signed. An hourly pass deletes the `Certificate`
-and `Secret` of a machine that is gone or has no named proxy any more. A
-`Certificate` cert-manager can't issue is logged by `boxd-control` with
-cert-manager's reason (`kubectl -n <cert_namespace> describe certificate`
-shows it too); the certificate already stored keeps being served.
+**How it works.** `boxd-control` (its leader) generates an ECDSA P-256 keypair
+and PKCS#10 CSR in memory and submits a `cert-manager.io/v1`
+`CertificateRequest` in `cert_namespace`, named `boxd-cert-<hash>-<rand>`,
+labelled `boxd.sh/managed-by=boxd-control`, and annotated
+`boxd.sh/domain=<name>`. Once cert-manager signs the request (`Ready=True`),
+`boxd-control` reads the certificate chain from `status.certificate`, stores
+the pair in the cluster's Raft state, and deletes the `CertificateRequest`
+immediately (steady state leaves zero objects in Kubernetes, and private keys
+never touch a Kubernetes `Secret`). The proxies pick up new certificates within
+seconds. A machine that gets a named proxy is requested at once; its HTTPS
+works once the issuer has signed. Every minute `boxd-control` checks for
+missing or due-for-renewal certificates (renewing at `renew_before_hours`
+before expiry, or at two-thirds of the leaf's actual lifetime when unset or
+clamped). A request cert-manager rejects is logged with its reason and retried
+with exponential backoff (keeping the failed `CertificateRequest` visible for
+`kubectl -n <cert_namespace> describe certificaterequest` until the next retry);
+existing certificates in Raft keep being served.
 
 **Access.** `apply` gives `boxd-control` a ServiceAccount of its own and a
-Role in `cert_namespace` only: `certificates.cert-manager.io` (get, list,
-create, update, patch, delete) and `secrets` (get, list, delete). RBAC can't
-narrow Secrets by label, which is why the certificates have a namespace of
-their own: `boxd-control` has no access to the Secrets in boxd's namespace.
-A namespaced `Issuer` must be in `cert_namespace` (`apply` creates the
-namespace; create the `Issuer` there and apply again).
+Role in `cert_namespace` only: `certificaterequests.cert-manager.io` (`get`,
+`list`, `create`, `delete`). `boxd-control` has **no `Secret` access in any
+namespace**, so a namespaced `Issuer` (and its signing-key or credential
+`Secret`s) can safely live in `cert_namespace` without `boxd-control` being
+able to read or delete those `Secret`s (`apply` creates `cert_namespace` when
+separate from boxd's namespace; create the `Issuer` there and apply again).
+
+**`approver-policy`.** With cert-manager's default auto-approver, built-in
+issuers and external issuers work out of the box. If your cluster replaces the
+default approver with `cert-manager-approver-policy`, cert-manager stamps
+`spec.username: system:serviceaccount:<[gke].namespace>:boxd-control` on every
+`CertificateRequest` `boxd-control` submits: grant that ServiceAccount the
+`use` verb on a matching `CertificateRequestPolicy` (and configure
+`app.approveSignerNames` on `approver-policy` for any external issuer).
 
 **Checks.** `apply` refuses to start `boxd-control` on cert-manager unless the
-`certificates.cert-manager.io` CRD exists and the issuer does, and warns when
-the issuer isn't Ready.
+`certificaterequests.cert-manager.io` CRD exists and the issuer does, warns
+when the issuer isn't Ready, and notes `approver-policy` if its CRD is present.
 
 **Not available with cert-manager.** Org domains and custom domains (both
 need boxd to answer for names outside the zone): `boxd-ctl org set-domain`
@@ -1067,10 +1080,10 @@ pending with that reason. Ones that were active before the switch keep their
 certificates until those expire; nothing renews them.
 
 **Switching away.** With another `ca`, `apply` deletes `boxd-control`'s
-`Certificate`s and `Secret`s (by their label) once control runs the new
-setting, so cert-manager stops renewing them, and removes the Role and
-RoleBinding. `cert_namespace` itself is left: your `Issuer` may be there.
-Changing `cert_namespace` cleans the old one the same way.
+`CertificateRequest`s (and any legacy `Certificate`s/`Secret`s) by their label
+once control runs the new setting, and removes the Role and RoleBinding.
+`cert_namespace` itself is left: your `Issuer` may be there. Changing
+`cert_namespace` cleans the old one the same way.
 
 ---
 

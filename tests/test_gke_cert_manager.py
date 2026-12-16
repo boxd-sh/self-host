@@ -45,6 +45,9 @@ class Validation(unittest.TestCase):
         doc = cm_doc({"issuer_kind": "Issuer", "cert_namespace": "pki", "duration_hours": 168,
                       "renew_before_hours": 48, "set_common_name": True})
         self.assertEqual(validate(doc), "")
+        # With CertificateRequests, boxd-control has zero Secret access, so cert_namespace
+        # may even be [gke].namespace (e.g. a customer's namespaced Issuer in boxd).
+        self.assertEqual(validate(cm_doc({"issuer_kind": "Issuer", "cert_namespace": "boxd"})), "")
         ext = cm_doc({"issuer_kind": "GoogleCASClusterIssuer",
                       "issuer_group": "cas-issuer.jetstack.io"})
         self.assertEqual(validate(ext), "")
@@ -63,7 +66,6 @@ class Validation(unittest.TestCase):
             '"ClusterIssuer" or "Issuer" for cert-manager.io': cm_doc({"issuer_kind": "CAIssuer"}),
             "external issuer's kind": cm_doc({"issuer_group": "x.io", "issuer_kind": "lower"}),
             "issuer_group must be an API group": cm_doc({"issuer_group": ""}),
-            "can't be [gke].namespace": cm_doc({"cert_namespace": "boxd"}),
             "cert_namespace must be a Kubernetes namespace": cm_doc({"cert_namespace": "Certs"}),
             "not kube-*": cm_doc({"cert_namespace": "kube-certs"}),
             "duration_hours must be a whole number": cm_doc({"duration_hours": 0}),
@@ -148,9 +150,12 @@ class Render(unittest.TestCase):
         self.assertEqual(role["metadata"]["namespace"], "boxd-certs")
         self.assertEqual(binding["metadata"]["namespace"], "boxd-certs")
         self.assertEqual(role["rules"], [
-            {"apiGroups": ["cert-manager.io"], "resources": ["certificates"],
-             "verbs": ["get", "list", "create", "update", "patch", "delete"]},
-            {"apiGroups": [""], "resources": ["secrets"], "verbs": ["get", "list", "delete"]}])
+            {"apiGroups": ["cert-manager.io"], "resources": ["certificaterequests"],
+             "verbs": ["get", "list", "create", "delete"]}])
+        # Zero Secret and zero Certificate access anywhere.
+        all_resources = [res for rule in role["rules"] for res in rule["resources"]]
+        self.assertNotIn("secrets", all_resources)
+        self.assertNotIn("certificates", all_resources)
         self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "boxd-control",
                                                 "namespace": "boxd"}])
         self.assertEqual(binding["roleRef"]["kind"], "Role")
@@ -166,6 +171,17 @@ class Render(unittest.TestCase):
         self.assertEqual(kinds, ["Namespace", "Role", "RoleBinding"])
         sts = by_kind(r.control_objects("h"), "StatefulSet", "boxd-control")
         self.assertEqual(sts["spec"]["template"]["spec"]["serviceAccountName"], "boxd-control")
+
+    def test_same_namespace_does_not_duplicate_namespace_object(self):
+        r = self.r(cm_doc({"issuer_kind": "Issuer", "cert_namespace": "boxd"}))
+        objs = r.base_objects()
+        namespaces = [o["metadata"]["name"] for o in objs if o["kind"] == "Namespace"]
+        self.assertEqual(namespaces, ["boxd"])
+        role = by_kind(objs, "Role", "boxd-control")
+        self.assertEqual(role["metadata"]["namespace"], "boxd")
+        self.assertEqual(role["rules"], [
+            {"apiGroups": ["cert-manager.io"], "resources": ["certificaterequests"],
+             "verbs": ["get", "list", "create", "delete"]}])
 
     def test_nothing_without_cert_manager(self):
         r = self.r(gke_doc())
@@ -209,13 +225,22 @@ class Kube(unittest.TestCase):
                                        "message": "Signing CA verified"}]}}
 
     def test_preflight_passes_with_the_crd_and_the_issuer(self):
+        self.fake.missing_crds.add(kube.APPROVER_POLICY_CRD)
         self.ready_issuer()
         kube.cert_manager_preflight(config.Config(cm_doc()))
         logs = " ".join(str(c) for c in kube.log.call_args_list)
         self.assertIn("is Ready", logs)
+        self.assertNotIn("approver-policy", logs)
+
+    def test_preflight_notes_approver_policy_when_present(self):
+        self.ready_issuer()
+        kube.cert_manager_preflight(config.Config(cm_doc()))
+        logs = " ".join(str(c) for c in kube.log.call_args_list)
+        self.assertIn("approver-policy", logs)
+        self.assertIn("system:serviceaccount:boxd:boxd-control", logs)
 
     def test_preflight_without_cert_manager(self):
-        self.fake.missing_crds.add(kube.CERTIFICATE_CRD)
+        self.fake.missing_crds.add(kube.CERT_REQUEST_CRD)
         with self.assertRaisesRegex(InstallError, "install cert-manager"):
             kube.cert_manager_preflight(config.Config(cm_doc()))
 
@@ -261,6 +286,7 @@ class Kube(unittest.TestCase):
 
     def test_cleanup_takes_only_what_control_labelled(self):
         ours = {"boxd.sh/managed-by": "boxd-control"}
+        self.managed("boxd-certs", kube.CERT_REQUEST_CRD, "boxd-cert-a-1234", ours)
         self.managed("boxd-certs", kube.CERTIFICATE_CRD, "boxd-cert-a", ours)
         self.managed("boxd-certs", "secrets", "boxd-cert-a", ours)
         self.managed("boxd-certs", "secrets", "corp-root", {})
@@ -270,18 +296,30 @@ class Kube(unittest.TestCase):
         logs = [str(c) for c in kube.log.call_args_list]
         self.assertEqual([ln for ln in logs if "cleanup" in ln],
                          ["call('cert-manager cleanup in boxd-certs: 1 "
+                          "certificaterequests.cert-manager.io deleted')",
+                          "call('cert-manager cleanup in boxd-certs: 1 "
                           "certificates.cert-manager.io deleted')",
                           "call('cert-manager cleanup in boxd-certs: 1 secrets deleted')"])
         kube.log.reset_mock()
         kube.cert_manager_cleanup(config.Config(gke_doc()), ["boxd-certs"])
         self.assertFalse(any("cleanup" in str(c) for c in kube.log.call_args_list),
                          "nothing deleted, nothing said")
-        # Certificates go before their Secrets (cert-manager would make a Secret again).
+        # Legacy Certificates go before their Secrets (cert-manager would make a Secret again).
         deletes = [c[1] for c, ns in self.fake.ns_calls if c[0] == "delete"]
-        self.assertEqual(deletes[:2], [kube.CERTIFICATE_CRD, "secrets"])
+        self.assertEqual(deletes[:3], [kube.CERT_REQUEST_CRD, kube.CERTIFICATE_CRD, "secrets"])
+
+    def test_legacy_cleanup_keeps_live_certificaterequests(self):
+        ours = {"boxd.sh/managed-by": "boxd-control"}
+        self.managed("boxd-certs", kube.CERT_REQUEST_CRD, "boxd-cert-live-1", ours)
+        self.managed("boxd-certs", kube.CERTIFICATE_CRD, "boxd-cert-old", ours)
+        self.managed("boxd-certs", "secrets", "boxd-cert-old", ours)
+        self.managed("boxd-certs", "secrets", "issuer-ca", {})
+        kube.cert_manager_cleanup_legacy(config.Config(cm_doc()), ["boxd-certs"])
+        self.assertEqual(sorted(k[2] for k in self.fake.ns_objects),
+                         ["boxd-cert-live-1", "issuer-ca"])
 
     def test_cleanup_without_cert_manager_is_a_no_op(self):
-        self.fake.missing_crds.add(kube.CERTIFICATE_CRD)
+        self.fake.missing_crds.update({kube.CERT_REQUEST_CRD, kube.CERTIFICATE_CRD})
         kube.cert_manager_cleanup(config.Config(gke_doc()), ["boxd-certs"])
         self.assertEqual(self.fake.ns_calls, [])
 
