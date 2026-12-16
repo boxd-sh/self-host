@@ -118,6 +118,10 @@ TOLERATE_POOLS = [{"key": POOL_LABEL, "operator": "Exists", "effect": "NoSchedul
 # Control runs boxd-control itself (module docstring): what the entrypoint
 # would set up for it, then its own voter's config.
 CONTROL_SOCKET = "/run/boxd/control.sock"
+# [acme] ca = "cert-manager": control's ServiceAccount (and its Role and RoleBinding in the
+# cert namespace), and the label the installer puts on the cert namespace it applies.
+CONTROL_SA = "boxd-control"
+CERT_NS_LABEL = "boxd.sh/cert-namespace"
 CONTROL_START = ('mkdir -p /var/lib/boxd/control /run/boxd /etc/boxd && '
                  'ulimit -n 1048576 2>/dev/null; ulimit -l unlimited 2>/dev/null; '
                  'exec boxd-control --config="/etc/boxd-src/control-${POD_NAME##*-}.toml"')
@@ -499,7 +503,44 @@ class KubeRenderer(render.Renderer):
                          "metadata": self._meta("boxd-downloads"),
                          "data": {os.path.basename(k): v for k, v in sorted(downloads.items())}})
         objs += self.node_prep_objects()
+        objs += self.cert_manager_objects()
         return objs
+
+    def cert_manager(self) -> dict | None:
+        """[acme] ca = "cert-manager" with its defaults (config.cert_manager_settings)."""
+        if self.cfg.acme_ca != "cert-manager":
+            return None
+        return config.cert_manager_settings(self.cfg.doc)
+
+    def cert_manager_objects(self) -> list[dict]:
+        """With [acme] ca = "cert-manager": control's ServiceAccount and its access to the
+        Certificates and Secrets, in a namespace of their own. RBAC can't narrow Secret
+        access by label, so a Role in boxd's namespace would let control read and delete
+        boxd-config: the Role and its binding live in the cert namespace alone, and
+        control has no Secret access in boxd's. The namespace is applied, never pruned
+        (your namespaced Issuer may live there)."""
+        cm = self.cert_manager()
+        if cm is None:
+            return []
+        cns = cm["cert_namespace"]
+        name = CONTROL_SA
+
+        def meta(n: str) -> dict:
+            return {**self._meta(n, namespaced=False), "namespace": cns}
+        return [
+            {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": self._meta(name)},
+            {"apiVersion": "v1", "kind": "Namespace",
+             "metadata": {"name": cns, "labels": {**self.labels, CERT_NS_LABEL: "true"}}},
+            {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": meta(name),
+             "rules": [{"apiGroups": ["cert-manager.io"], "resources": ["certificates"],
+                        "verbs": ["get", "list", "create", "update", "patch", "delete"]},
+                       {"apiGroups": [""], "resources": ["secrets"],
+                        "verbs": ["get", "list", "delete"]}]},
+            {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+             "metadata": meta(name),
+             "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
+             "subjects": [{"kind": "ServiceAccount", "name": name, "namespace": self.ns}]},
+        ]
 
     def node_prep_objects(self) -> list[dict]:
         """The DaemonSet that readies a worker node (boxd's node-prep image):
@@ -570,8 +611,11 @@ class KubeRenderer(render.Renderer):
         select = {"matchLabels": {"app": "boxd-control"}}
         affinity = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
             {"labelSelector": select, "topologyKey": "kubernetes.io/hostname"}]}}
+        # With cert-manager, control asks the Kubernetes API as its own account
+        # (cert_manager_objects); otherwise it keeps the namespace's default one.
+        account = {"serviceAccountName": CONTROL_SA} if self.cert_manager() else {}
         pod = self._pod_spec(
-            "system", affinity=affinity, terminationGracePeriodSeconds=30,
+            "system", affinity=affinity, terminationGracePeriodSeconds=30, **account,
             containers=[{
                 "name": "control", "image": self.image(),
                 "command": ["/bin/sh", "-c"], "args": [CONTROL_START],

@@ -71,6 +71,7 @@ variables {
   kms_suffix            = "abc123"
   hold_start            = "2026-11-10T00:00:00Z"
   machine_sizes         = [{ vcpu = 2, memory_gb = 8 }]
+  zone                  = "boxd.example.com"
 }
 
 run "create" {
@@ -215,6 +216,124 @@ run "shared_vpc" {
   assert {
     condition     = google_compute_forwarding_rule.edge["0"].allow_global_access == true
     error_message = "internal passthrough LB allows global access across regions / NCC Mesh"
+  }
+  assert {
+    condition     = google_compute_firewall.edge_cloud_dns[0].project == "host-proj" && one(google_compute_firewall.edge_cloud_dns[0].source_ranges) == "35.199.192.0/19"
+    error_message = "Shared VPC internal: Cloud DNS forwarders reach the edges, rule in the host project"
+  }
+  assert {
+    condition     = length(google_dns_managed_zone.boxd_forwarding) == 0
+    error_message = "no forwarding zone unless cloud_dns_forwarding"
+  }
+}
+
+run "shared_vpc_cloud_dns_forwarding" {
+  command = apply
+  override_data {
+    target = data.google_container_cluster.existing
+    values = {
+      subnetwork      = "projects/host-proj/regions/europe-west4/subnetworks/shared-nodes"
+      release_channel = [{ channel = "REGULAR" }]
+      ip_allocation_policy = [{
+        cluster_ipv4_cidr_block  = "172.30.0.0/16"
+        services_ipv4_cidr_block = "172.31.0.0/20"
+      }]
+    }
+  }
+  override_data {
+    target = data.google_compute_subnetwork.existing
+    values = {
+      ip_cidr_range = "10.80.0.0/20"
+      network       = "https://www.googleapis.com/compute/v1/projects/host-proj/global/networks/shared"
+      self_link     = "https://www.googleapis.com/compute/v1/projects/host-proj/regions/europe-west4/subnetworks/shared-nodes"
+    }
+  }
+  variables {
+    create_cluster            = false
+    existing_cluster_name     = "platform"
+    existing_cluster_location = "europe-west4"
+    vpc_cidr                  = ""
+    admin_cidrs               = []
+    system_nodes_per_zone     = 1
+    system_tainted            = true
+    ingress                   = "internal"
+    edge_source_ranges        = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    kms_suffix                = ""
+    hold_start                = ""
+    cloud_dns_forwarding      = true
+  }
+  assert {
+    condition     = google_dns_managed_zone.boxd_forwarding[0].project == "host-proj" && google_dns_managed_zone.boxd_forwarding[0].dns_name == "boxd.example.com." && google_dns_managed_zone.boxd_forwarding[0].visibility == "private"
+    error_message = "Shared VPC: the forwarding zone goes in the host project, for the zone"
+  }
+  assert {
+    condition     = one(one(google_dns_managed_zone.boxd_forwarding[0].private_visibility_config).networks).network_url == "https://www.googleapis.com/compute/v1/projects/host-proj/global/networks/shared"
+    error_message = "the forwarding zone is visible to the cluster's VPC"
+  }
+  assert {
+    condition     = length(one(google_dns_managed_zone.boxd_forwarding[0].forwarding_config).target_name_servers) == 2 && alltrue([for t in one(google_dns_managed_zone.boxd_forwarding[0].forwarding_config).target_name_servers : t.forwarding_path == "private"]) && toset([for t in one(google_dns_managed_zone.boxd_forwarding[0].forwarding_config).target_name_servers : t.ipv4_address]) == toset([for a in google_compute_address.edge : a.address])
+    error_message = "one private-path target per edge, at the edge's internal address"
+  }
+  assert {
+    condition     = !contains(keys(google_project_service.services), "dns.googleapis.com")
+    error_message = "the zone is in the host project: its API is not enabled from the service project"
+  }
+  assert {
+    condition     = output.cloud_dns_zone.project == "host-proj" && output.cloud_dns_zone.dns_name == "boxd.example.com."
+    error_message = "the zone is in the outputs, for the DNS setup apply prints"
+  }
+}
+
+run "cloud_dns_forwarding_same_project_and_own_project" {
+  command = apply
+  variables {
+    ingress              = "internal"
+    edge_source_ranges   = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    cloud_dns_forwarding = true
+  }
+  assert {
+    condition     = google_dns_managed_zone.boxd_forwarding[0].project == "tftest" && contains(keys(google_project_service.services), "dns.googleapis.com")
+    error_message = "the zone in the cluster's own project enables the Cloud DNS API there"
+  }
+  assert {
+    condition     = length(google_compute_firewall.edge_cloud_dns) == 1
+    error_message = "internal + manage_firewalls: the Cloud DNS forwarders' rule"
+  }
+}
+
+run "cloud_dns_project_and_no_managed_firewalls" {
+  command = apply
+  variables {
+    ingress              = "internal"
+    edge_source_ranges   = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    cloud_dns_forwarding = true
+    cloud_dns_project    = "dns-proj"
+    manage_firewalls     = false
+  }
+  assert {
+    condition     = google_dns_managed_zone.boxd_forwarding[0].project == "dns-proj" && !contains(keys(google_project_service.services), "dns.googleapis.com")
+    error_message = "cloud_dns_project: the zone goes there, and its API is the operator's"
+  }
+  assert {
+    condition     = length(google_compute_firewall.edge_cloud_dns) == 0
+    error_message = "manage_firewalls = false: no Cloud DNS rule either"
+  }
+}
+
+
+run "public_has_no_cloud_dns_rule_or_zone" {
+  command = apply
+  assert {
+    condition     = length(google_compute_firewall.edge_cloud_dns) == 0 && length(google_dns_managed_zone.boxd_forwarding) == 0
+    error_message = "public ingress: no Cloud DNS forwarding rule or zone"
+  }
+  assert {
+    condition     = !contains(keys(google_project_service.services), "dns.googleapis.com")
+    error_message = "no forwarding zone: the Cloud DNS API is not enabled"
+  }
+  assert {
+    condition     = output.cloud_dns_zone == null
+    error_message = "no forwarding zone in the outputs"
   }
 }
 

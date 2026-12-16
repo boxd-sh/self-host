@@ -41,3 +41,12 @@ output "storage_bucket" {
     bucket = google_storage_bucket.storage[0].name
   } : null
 }
+
+# The Cloud DNS forwarding zone (dns.tf), for the DNS setup apply prints.
+output "cloud_dns_zone" {
+  value = var.cloud_dns_forwarding ? {
+    name     = google_dns_managed_zone.boxd_forwarding[0].name
+    project  = google_dns_managed_zone.boxd_forwarding[0].project
+    dns_name = google_dns_managed_zone.boxd_forwarding[0].dns_name
+  } : null
+}

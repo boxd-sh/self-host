@@ -18,7 +18,13 @@ SERVICE_TABLES = {
 }
 INSTALLER_TABLES = ({"cluster", "network", "nodes", "license", "telemetry", "images", "windows"}
                     | set(clouds.CLOUDS) | set(clouds.TARGETS))
-ACME_CAS = ("gts", "zerossl", "local")
+ACME_CAS = ("gts", "zerossl", "local", "cert-manager")
+# [acme] keys of ca = "cert-manager" (rendered into control's [acme.cert_manager]).
+CERT_MANAGER_KEYS = ("issuer_name", "issuer_kind", "issuer_group", "cert_namespace",
+                     "duration_hours", "renew_before_hours", "set_common_name")
+CERT_MANAGER_GROUP = "cert-manager.io"
+K8S_NAMESPACE_RE = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
+K8S_KIND_RE = re.compile(r"[A-Z][A-Za-z0-9]{0,62}")
 PRIVATE_NET = ipaddress.ip_network("10.0.0.0/8")
 SHA_RE = r"[0-9a-f]{40}"
 # A channel boxd publishes for a license (e.g. `latest`); resolved to a
@@ -638,11 +644,12 @@ def _validate_worker_and_services(doc: dict, cloud: str, mod, errs: list[str]) -
             errs.append(f"[worker].dns_upstream: {e}")
 
     if "acme" not in doc:
-        errs.append('[acme] required: contact_email (public CAs), or ca = "local"')
+        errs.append('[acme] required: contact_email (public CAs), ca = "local", or '
+                    'ca = "cert-manager" (GKE)')
     else:
         for k in doc["acme"]:
             if k in ("directory_url", "eab_kid", "eab_hmac_key", "eab_single_use",
-                     "local_ca"):
+                     "local_ca", "cert_manager"):
                 errs.append(f"[acme].{k} is forced by the installer — remove it")
         ca = doc["acme"].get("ca", mod.DEFAULT_CA)
         if ca not in ACME_CAS:
@@ -650,7 +657,13 @@ def _validate_worker_and_services(doc: dict, cloud: str, mod, errs: list[str]) -
         elif ca == "gts" and cloud != "gcp":
             errs.append('[acme].ca = "gts" needs a GCP project to mint its EAB key — '
                         f'use "zerossl" on [{cloud}] clusters')
-        if ca != "local" and "contact_email" not in doc["acme"]:
+        if ca == "cert-manager":
+            _validate_cert_manager(doc, errs)
+        else:
+            for k in CERT_MANAGER_KEYS:
+                if k in doc["acme"]:
+                    errs.append(f'[acme].{k} is only for ca = "cert-manager"')
+        if ca not in ("local", "cert-manager") and "contact_email" not in doc["acme"]:
             errs.append("[acme].contact_email required")
         if "dns_verify_resolver" in doc["acme"]:
             try:
@@ -662,6 +675,71 @@ def _validate_worker_and_services(doc: dict, cloud: str, mod, errs: list[str]) -
     for k in ("auth_configs", "webhook_secret", "connect_domain"):
         if k in doc.get("automations", {}):
             errs.append(f"[automations].{k} is derived by the installer — remove it")
+
+def cert_manager_settings(doc: dict) -> dict:
+    """[acme] of ca = "cert-manager" with its defaults: the issuer
+    (a ClusterIssuer of cert-manager.io unless set) and the namespace the
+    Certificates and their Secrets live in (<[gke].namespace>-certs)."""
+    a = doc.get("acme") or {}
+    ns = (doc.get("gke") or {}).get("namespace", "boxd")
+    return {"issuer_name": a.get("issuer_name"),
+            "issuer_kind": a.get("issuer_kind", "ClusterIssuer"),
+            "issuer_group": a.get("issuer_group", CERT_MANAGER_GROUP),
+            "cert_namespace": a.get("cert_namespace", f"{ns}-certs"),
+            "duration_hours": a.get("duration_hours"),
+            "renew_before_hours": a.get("renew_before_hours"),
+            "set_common_name": a.get("set_common_name", False)}
+
+def cluster_issuer(cm: dict) -> bool:
+    """Whether the issuer is cluster-scoped (a namespaced one lives in the cert namespace)."""
+    return cm["issuer_kind"].endswith("ClusterIssuer")
+
+def _validate_cert_manager(doc: dict, errs: list[str]) -> None:
+    """ca = "cert-manager": the cluster's cert-manager issues the zone's certs through a
+    ClusterIssuer or Issuer of yours. GKE only: boxd-control asks the Kubernetes API it
+    runs in."""
+    if "gke" not in doc:
+        errs.append('[acme].ca = "cert-manager" needs [gke]: boxd-control asks the cert-manager '
+                    "of the Kubernetes cluster it runs in")
+    cm = cert_manager_settings(doc)
+    name = cm["issuer_name"]
+    if not (isinstance(name, str) and name.strip()):
+        errs.append('[acme].issuer_name required with ca = "cert-manager": the ClusterIssuer '
+                    "(or Issuer) that signs the cluster's certificates")
+    group, kind = cm["issuer_group"], cm["issuer_kind"]
+    if not (isinstance(group, str) and group.strip()):
+        errs.append(f"[acme].issuer_group must be an API group, got {group!r}")
+    elif group == CERT_MANAGER_GROUP:
+        if kind not in ("ClusterIssuer", "Issuer"):
+            errs.append(f'[acme].issuer_kind must be "ClusterIssuer" or "Issuer" for '
+                        f"{CERT_MANAGER_GROUP}, got {kind!r}")
+    elif not (isinstance(kind, str) and K8S_KIND_RE.fullmatch(kind)):
+        errs.append(f"[acme].issuer_kind must be your external issuer's kind (e.g. "
+                    f'"GoogleCASClusterIssuer"), got {kind!r}')
+    cns = cm["cert_namespace"]
+    gke_ns = (doc.get("gke") or {}).get("namespace", "boxd")
+    if not (isinstance(cns, str) and K8S_NAMESPACE_RE.fullmatch(cns)) or \
+            str(cns).startswith("kube-"):
+        errs.append(f"[acme].cert_namespace must be a Kubernetes namespace name (lowercase "
+                    f"letters, digits, dashes; not kube-*), got {cns!r}")
+    elif cns == gke_ns:
+        errs.append(f"[acme].cert_namespace can't be [gke].namespace ({gke_ns}): boxd-control "
+                    "may read and delete every Secret in the cert namespace, so it gets one of "
+                    "its own")
+    hours = {}
+    for k in ("duration_hours", "renew_before_hours"):
+        v = cm[k]
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            errs.append(f"[acme].{k} must be a whole number of hours, at least 1, got {v!r}")
+        else:
+            hours[k] = v
+    if len(hours) == 2 and hours["renew_before_hours"] >= hours["duration_hours"]:
+        errs.append(f"[acme].renew_before_hours ({hours['renew_before_hours']}) must be less "
+                    f"than duration_hours ({hours['duration_hours']})")
+    if not isinstance(cm["set_common_name"], bool):
+        errs.append("[acme].set_common_name must be true or false")
 
 # boxd-console trims [oidc] values with Rust's str::trim, which takes the
 # Unicode White_Space characters. Python's str.strip() also takes

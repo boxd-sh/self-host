@@ -41,7 +41,7 @@ import tempfile
 import time
 import tomllib
 
-from . import cluster, kube_render, tf
+from . import cluster, config, kube_render, tf
 from .clouds import gke
 from .kube_render import CONFIG_HASH, SPEC_HASH, SRC
 from .util import InstallError, log, run
@@ -55,6 +55,9 @@ PRUNE = (("services", "Service", True),
          ("configmaps", "ConfigMap", True),
          ("poddisruptionbudgets.policy", "PodDisruptionBudget", True),
          ("serviceaccounts", "ServiceAccount", True),
+         # cert-manager's Role and RoleBinding live in the cert namespace (prune_namespaces).
+         ("roles.rbac.authorization.k8s.io", "Role", True),
+         ("rolebindings.rbac.authorization.k8s.io", "RoleBinding", True),
          ("podmonitorings.monitoring.googleapis.com", "PodMonitoring", True),
          ("clusterroles.rbac.authorization.k8s.io", "ClusterRole", False),
          ("clusterrolebindings.rbac.authorization.k8s.io", "ClusterRoleBinding", False),
@@ -67,6 +70,9 @@ FILE_TIMEOUT = 300
 REGISTER_TIMEOUT = 300
 GAVE_UP = "registration failed after"
 MONITORING_CRD = "podmonitorings.monitoring.googleapis.com"
+CERTIFICATE_CRD = "certificates.cert-manager.io"
+# What boxd-control labels its Certificates and (through spec.secretTemplate) their Secrets with.
+CONTROL_CERTS = "boxd.sh/managed-by=boxd-control"
 
 _kubeconfig: str | None = None
 _kube_dir: str | None = None
@@ -105,10 +111,11 @@ def _ensure(cfg) -> None:
         connect(cfg, cluster._tf_out)
 
 def kubectl(cfg, *args: str, check: bool = True, quiet: bool = True,
-            input: str | None = None):
+            input: str | None = None, ns: str | None = None):
+    """kubectl in boxd's namespace, or in `ns`."""
     _ensure(cfg)
-    return run(["kubectl", f"--kubeconfig={_kubeconfig}", f"--namespace={namespace(cfg)}", *args],
-               capture=True, check=check, quiet=quiet, input=input)
+    return run(["kubectl", f"--kubeconfig={_kubeconfig}", f"--namespace={ns or namespace(cfg)}",
+                *args], capture=True, check=check, quiet=quiet, input=input)
 
 def get(cfg, resource: str, name: str | None = None, selector_: str | None = None) -> dict | None:
     """One object (None when it doesn't exist) or a list."""
@@ -124,43 +131,81 @@ def get(cfg, resource: str, name: str | None = None, selector_: str | None = Non
 
 def apply(cfg, objs: list[dict], out_dir: str, name: str) -> None:
     """Server-side apply, owning every field it sets (--force-conflicts: a
-    `kubectl scale` or an edit by hand is taken back)."""
+    `kubectl scale` or an edit by hand is taken back). kubectl refuses a list
+    with objects of another namespace than its --namespace, so those (the
+    cert namespace's Role and RoleBinding) go in a call of their own per
+    namespace, after boxd's namespace and the cluster-scoped objects (which
+    hold that Namespace)."""
     if not objs:
         return
-    path = os.path.join(out_dir, f"kube-{name}.json")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        json.dump({"apiVersion": "v1", "kind": "List", "items": objs}, fh)
-    res = kubectl(cfg, "apply", "--server-side", "--force-conflicts",
-                  f"--field-manager={FIELD_MANAGER}", "-f", path, check=False)
-    if res.returncode != 0:
-        raise InstallError(f"kubectl apply ({name}) failed: {(res.stderr or '').strip()[-1500:]}")
-    os.remove(path)
+    own = namespace(cfg)
+    groups: dict[str, list[dict]] = {own: []}
+    for o in objs:
+        groups.setdefault(o.get("metadata", {}).get("namespace") or own, []).append(o)
+    for ns, items in groups.items():
+        if not items:
+            continue
+        part = name if ns == own else f"{name}-{ns}"
+        path = os.path.join(out_dir, f"kube-{part}.json")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"apiVersion": "v1", "kind": "List", "items": items}, fh)
+        res = kubectl(cfg, "apply", "--server-side", "--force-conflicts",
+                      f"--field-manager={FIELD_MANAGER}", "-f", path, check=False,
+                      ns=None if ns == own else ns)
+        if res.returncode != 0:
+            raise InstallError(f"kubectl apply ({part}) failed: "
+                               f"{(res.stderr or '').strip()[-1500:]}")
+        os.remove(path)
     changed = [ln for ln in (res.stdout or "").splitlines() if ln.strip()]
     log(f"applied {name}: {len(objs)} object(s)" + (f" ({len(changed)} reported)" if changed else ""))
 
-def prune(cfg, rendered: list[dict]) -> list[str]:
+def prune_namespaces(cfg, state=None) -> list[str]:
+    """The namespaces prune looks in: boxd's, and with cert-manager the cert namespace,
+    now and as the last deploy recorded it (so a change or a switch away takes control's
+    Role and RoleBinding with it). The cert namespace itself is never deleted."""
+    out = [namespace(cfg)]
+    if cfg.acme_ca == "cert-manager":
+        out.append(config.cert_manager_settings(cfg.doc)["cert_namespace"])
+    prev = ((state.data.get("gke") or {}).get("cert_namespace") if state else None)
+    if prev:
+        out.append(prev)
+    return list(dict.fromkeys(out))
+
+def prune(cfg, rendered: list[dict], namespaces: list[str] | None = None) -> list[str]:
     """Delete what carries the installer's labels and is no longer rendered
-    (an edge's objects, PodMonitorings with observability off, ...). The
-    StatefulSets of control and the workers are never pruned."""
-    keep = {(o["kind"], o["metadata"]["name"]) for o in rendered}
+    (an edge's objects, PodMonitorings with observability off, cert-manager's
+    Role when the cluster leaves it, ...). The StatefulSets of control and the
+    workers are never pruned. Namespaced kinds are looked for in each of
+    `namespaces` (default: boxd's)."""
+    own = namespace(cfg)
+    namespaced_kinds = {k for _, k, namespaced in PRUNE if namespaced}
+    keep = {(o["kind"],
+             o["metadata"].get("namespace", own) if o["kind"] in namespaced_kinds else "",
+             o["metadata"]["name"])
+            for o in rendered}
     deleted = []
-    for resource, kind, _ in PRUNE:
-        res = kubectl(cfg, "get", resource, "-l", selector(cfg), "-o", "json", check=False)
-        if res.returncode != 0:
-            err = res.stderr or ""
-            if "doesn't have a resource type" in err or "could not find the requested resource" in err:
-                continue  # e.g. no PodMonitoring CRD (managed Prometheus off)
-            raise InstallError(f"kubectl get {resource} failed: {err.strip()[-600:]}")
-        for item in json.loads(res.stdout or "{}").get("items", []):
-            name = item["metadata"]["name"]
-            if (kind, name) in keep:
-                continue
-            if (kind, name) in PROTECTED:
-                raise InstallError(f"refusing to prune {kind} {name}: it is never removed by apply")
-            log(f"pruning {kind} {name} (no longer rendered)")
-            kubectl(cfg, "delete", resource, name, "--ignore-not-found")
-            deleted.append(f"{kind}/{name}")
+    for resource, kind, namespaced in PRUNE:
+        for ns in (namespaces or [own]) if namespaced else [own]:
+            res = kubectl(cfg, "get", resource, "-l", selector(cfg), "-o", "json", check=False,
+                          ns=ns)
+            if res.returncode != 0:
+                err = res.stderr or ""
+                if "doesn't have a resource type" in err or \
+                        "could not find the requested resource" in err:
+                    continue  # e.g. no PodMonitoring CRD (managed Prometheus off)
+                raise InstallError(f"kubectl get {resource} failed: {err.strip()[-600:]}")
+            for item in json.loads(res.stdout or "{}").get("items", []):
+                name = item["metadata"]["name"]
+                if (kind, ns if namespaced else "", name) in keep:
+                    continue
+                if (kind, name) in PROTECTED and ns == own:
+                    raise InstallError(f"refusing to prune {kind} {name}: it is never removed "
+                                       "by apply")
+                where = f" in {ns}" if namespaced and ns != own else ""
+                log(f"pruning {kind} {name}{where} (no longer rendered)")
+                kubectl(cfg, "delete", resource, name, "--ignore-not-found", ns=ns)
+                deleted.append(f"{kind}/{name}" + (f"@{ns}" if where else ""))
     return deleted
 
 def _wait(probe, timeout: int, every: int, what: str, hint: str = ""):
@@ -623,6 +668,85 @@ def _wait_crd(cfg, crd: str, timeout: int = 180) -> bool:
             return False
         time.sleep(10)
 
+def _crd_exists(cfg, crd: str) -> bool:
+    res = kubectl(cfg, "get", "crd", crd, check=False)
+    if res.returncode == 0:
+        return True
+    err = res.stderr or ""
+    if "NotFound" in err or "not found" in err:
+        return False
+    raise InstallError(f"kubectl get crd {crd} failed: {err.strip()[-600:]}")
+
+def cert_manager_preflight(cfg) -> None:
+    """[acme] ca = "cert-manager", before control starts on it: cert-manager is installed
+    (its Certificate CRD), and the issuer exists where control's Certificates will name it
+    (a namespaced Issuer in the cert namespace). An issuer that isn't Ready is a warning:
+    control waits for it, and the certificates come once it is."""
+    cm = config.cert_manager_settings(cfg.doc)
+    cns = cm["cert_namespace"]
+    if not _crd_exists(cfg, CERTIFICATE_CRD):
+        raise InstallError(
+            f'[acme] ca = "cert-manager", but the cluster has no {CERTIFICATE_CRD} CRD: '
+            "install cert-manager (https://cert-manager.io/docs/installation/) and your "
+            "issuer, then apply again")
+    kind, group, name = cm["issuer_kind"], cm["issuer_group"], cm["issuer_name"]
+    cluster_scoped = config.cluster_issuer(cm)
+    resource = f"{kind.lower()}.{group}"
+    res = kubectl(cfg, "get", resource, name, "-o", "json", check=False,
+                  ns=None if cluster_scoped else cns)
+    where = "" if cluster_scoped else f" in the namespace {cns}"
+    if res.returncode != 0:
+        err = (res.stderr or "").strip()
+        if "NotFound" in err or "not found" in err or "doesn't have a resource type" in err:
+            hint = ("" if cluster_scoped else
+                    f" (a namespaced issuer must be in [acme].cert_namespace, {cns}, where "
+                    "boxd's Certificates are; the installer has just created that namespace)")
+            raise InstallError(f"[acme].issuer_name: no {kind} {name!r} ({group}){where}{hint}: "
+                               "create it, or fix issuer_name / issuer_kind / issuer_group, "
+                               "then apply again")
+        raise InstallError(f"kubectl get {resource} {name} failed: {err[-600:]}")
+    conds = (json.loads(res.stdout or "{}").get("status") or {}).get("conditions") or []
+    ready = next((c for c in conds if c.get("type") == "Ready"), None)
+    if ready is None or ready.get("status") != "True":
+        why = (ready or {}).get("message") or (ready or {}).get("reason") or "no Ready condition"
+        log(f"warning: {kind} {name}{where} is not Ready ({why}): boxd's certificates are "
+            "issued once it is")
+    else:
+        log(f"cert-manager: {kind} {name}{where} is Ready")
+
+def cert_manager_cleanup(cfg, namespaces: list[str]) -> None:
+    """Delete boxd-control's Certificates, then their Secrets, in `namespaces`, so
+    cert-manager stops renewing certs nothing uses any more (the cluster left
+    cert-manager, or the cert namespace changed). cert-manager keeps a deleted
+    Certificate's Secret, hence both. Only what control labelled is touched. Raises on a
+    failure, so the namespace stays recorded and the next apply tries again."""
+    if not namespaces or not _crd_exists(cfg, CERTIFICATE_CRD):
+        return
+    for ns in namespaces:
+        for resource in (CERTIFICATE_CRD, "secrets"):
+            res = kubectl(cfg, "delete", resource, "-l", CONTROL_CERTS, "--ignore-not-found",
+                          ns=ns, check=False)
+            if res.returncode != 0:
+                raise InstallError(f"deleting boxd-control's {resource} in {ns} failed: "
+                                   f"{(res.stderr or '').strip()[-600:]}")
+            # kubectl says "No resources found" when nothing matched.
+            gone = [ln for ln in (res.stdout or "").splitlines() if ln.rstrip().endswith(" deleted")]
+            if gone:
+                log(f"cert-manager cleanup in {ns}: {len(gone)} {resource} deleted")
+
+def stale_cert_namespaces(cfg, state) -> list[str]:
+    """Cert namespaces whose Certificates nothing manages any more: the one the last deploy
+    recorded, when the cluster left cert-manager or moved to another (and boxd's own
+    namespace when it left, should a Certificate have landed there)."""
+    prev = (state.data.get("gke") or {}).get("cert_namespace") if state else None
+    if not prev:
+        return []
+    if cfg.acme_ca != "cert-manager":
+        return list(dict.fromkeys([prev, namespace(cfg)]))
+    if prev != config.cert_manager_settings(cfg.doc)["cert_namespace"]:
+        return [prev]
+    return []
+
 def _pods(cfg, app: str) -> dict[str, str]:
     lst = get(cfg, "pods", selector_=f"app={app}") or {}
     return {p["metadata"]["name"]: p["metadata"].get("uid") for p in lst.get("items", [])}
@@ -644,6 +768,8 @@ def deploy(cfg, r, state, out_dir: str, tf_out: dict) -> None:
     secret = r.secret(files)
     apply(cfg, base, out_dir, "base")
     apply(cfg, [secret], out_dir, "secret")
+    if cfg.acme_ca == "cert-manager":
+        cert_manager_preflight(cfg)
 
     # The usage graphs' ClickHouse ([gke] analytics), before the roles that write to it.
     clickhouse = r.clickhouse_objects(hashes.get("clickhouse", ""))
@@ -663,6 +789,8 @@ def deploy(cfg, r, state, out_dir: str, tf_out: dict) -> None:
         wait_for_file(cfg, f"boxd-control-{i}", "control", f"{SRC}/control-{i}.toml",
                       files[f"control-{i}.toml"])
     cluster.sync_config(cfg)
+    # Control runs the new [acme] now, so it no longer keeps these.
+    cert_manager_cleanup(cfg, stale_cert_namespaces(cfg, state))
 
     console = r.console_objects(hashes["console"], downloads=downloads)
     apply(cfg, console, out_dir, "console")
@@ -694,7 +822,8 @@ def deploy(cfg, r, state, out_dir: str, tf_out: dict) -> None:
         monitorings = []
     apply(cfg, monitorings, out_dir, "monitoring")
 
-    prune(cfg, base + [secret] + clickhouse + control + console + edges + workers + monitorings)
+    prune(cfg, base + [secret] + clickhouse + control + console + edges + workers + monitorings,
+          prune_namespaces(cfg, state))
     verify_registration(cfg, r.alloc)
 
 def clickhouse_schema(cfg) -> None:
@@ -731,13 +860,26 @@ def clickhouse_schema(cfg) -> None:
        f'do {client} -q "DROP TABLE IF EXISTS system.$t SYNC"; done', what="ClickHouse log sweep")
     log(f"ClickHouse schema: {len(new)} migration(s) applied, {len(files) - len(new)} already there")
 
-def teardown(cfg) -> None:
+def teardown(cfg, state=None) -> None:
     """Before terraform destroy on a cluster that stays (cluster = an existing
-    one): boxd's namespace and its cluster-scoped objects. Best effort."""
+    one): boxd's namespace and its cluster-scoped objects, and with cert-manager
+    control's Certificates, Secrets, Role and RoleBinding in the cert namespace
+    (which stays: your Issuer may live there). Best effort."""
     ns = namespace(cfg)
     for resource, _, namespaced in PRUNE:
         if not namespaced:
             kubectl(cfg, "delete", resource, "-l", selector(cfg), "--ignore-not-found",
                     check=False, quiet=False)
+    cert_ns = [n for n in prune_namespaces(cfg, state) if n != ns]
+    try:
+        cert_manager_cleanup(cfg, cert_ns + [ns])
+    except InstallError as e:
+        log(f"warning: {e}")
+    for cns in cert_ns:
+        for resource in ("rolebindings.rbac.authorization.k8s.io", "roles.rbac.authorization.k8s.io"):
+            kubectl(cfg, "delete", resource, "-l", selector(cfg), "--ignore-not-found",
+                    ns=cns, check=False, quiet=False)
+        log(f"the namespace {cns} is left in place (it may hold your Issuer): "
+            f"kubectl delete namespace {cns} when nothing else of yours is there")
     kubectl(cfg, "delete", "namespace", ns, "--ignore-not-found", "--wait=false", check=False,
             quiet=False)

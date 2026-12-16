@@ -168,7 +168,7 @@ def _destroy_gke_prepare(cfg, state, out_dir: str) -> None:
     if not gke.settings(cfg.doc)["create"] and state.data.get("gke"):
         try:
             kube.connect(cfg, tf.cached_outputs(state))
-            kube.teardown(cfg)
+            kube.teardown(cfg, state)
         except InstallError as e:
             log(f"warning: boxd's Kubernetes objects were not removed ({e}); delete the "
                 f"namespace {gke.settings(cfg.doc)['namespace']} by hand")

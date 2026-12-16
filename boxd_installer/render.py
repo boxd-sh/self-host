@@ -367,7 +367,22 @@ class Renderer:
     def _acme_table(self) -> dict:
         ca = self.cfg.acme_ca
         table = self.cfg.table("acme")
-        if ca == "local":
+        if ca == "cert-manager":
+            # No contact_email, directory or EAB either: an older boxd-control
+            # that doesn't know [acme.cert_manager] ignores the table and then
+            # refuses to start for the missing contact_email, rather than
+            # issuing from a public CA.
+            cm = config.cert_manager_settings(self.cfg.doc)
+            table_cm = {"issuer_name": cm["issuer_name"],
+                        "issuer_kind": cm["issuer_kind"],
+                        "issuer_group": cm["issuer_group"],
+                        "namespace": cm["cert_namespace"],
+                        "set_common_name": cm["set_common_name"]}
+            for k in ("duration_hours", "renew_before_hours"):
+                if cm[k] is not None:
+                    table_cm[k] = cm[k]
+            acme = {"cert_manager": table_cm}
+        elif ca == "local":
             # No contact_email, directory or EAB: an older boxd-control that
             # doesn't know local mode fails to parse this (contact_email is
             # required there) instead of starting against a public CA.
@@ -760,6 +775,10 @@ def glue_records(cfg, renderer: Renderer) -> str:
                  "instead: the nameservers above, each with its IP as a glue record.")
     return "\n".join(lines)
 
+def gke_forwarders() -> str:
+    from .clouds import gke
+    return gke.CLOUD_DNS_FORWARDERS
+
 def private_dns_setup(cfg, renderer: Renderer) -> str:
     """Private ingress (AWS) or internal ingress (GKE) has no registrar glue:
     the zone is only reachable inside the VPC, so resolvers that clients use
@@ -771,10 +790,26 @@ def private_dns_setup(cfg, renderer: Renderer) -> str:
     lines += [f"    {slot}  {renderer._advertised_ip(node)}" for slot, node in ns]
     if clouds.kubernetes(cfg):
         # GKE, ingress = "internal": internal passthrough load balancers.
-        lines += [f"  Conditional forwarder: {cfg.zone} -> {ips}",
-                  "    on your corporate DNS, or a Cloud DNS private forwarding zone for",
-                  f"    {cfg.zone} in the networks your clients resolve from (VPN, interconnect).",
-                  f"  Clients reach {cfg.zone} and *.{cfg.zone} at those internal load balancer",
+        zone = (renderer.tf or {}).get("cloud_dns_zone")
+        if zone:
+            # [gke] cloud_dns_forwarding: the VPC resolves the zone already. Clients
+            # elsewhere (VPN, interconnect) resolve through their own DNS, which a private
+            # zone doesn't reach.
+            lines += [f"  Cloud DNS forwarding zone {zone['name']} (project {zone['project']}):",
+                      f"    {zone['dns_name']} -> {ips}, for the VPC's own resolvers (queries",
+                      f"    come from {gke_forwarders()}: the edge-cloud-dns firewall rule, or",
+                      "    your own when manage_firewalls = false).",
+                      "  Clients off the VPC (VPN, interconnect) still need their DNS to forward",
+                      f"    {cfg.zone}: to a Cloud DNS inbound server policy on the VPC, or to",
+                      f"    {ips} directly, from your corporate resolvers."]
+        else:
+            lines += [f"  Conditional forwarder: {cfg.zone} -> {ips}",
+                      "    on your corporate DNS, or a Cloud DNS private forwarding zone for",
+                      f"    {cfg.zone} in the networks your clients resolve from (VPN, interconnect;",
+                      "    [gke] cloud_dns_forwarding = true makes one on the VPC). Cloud DNS",
+                      f"    forwards from {gke_forwarders()}: allow it to the edges on TCP/UDP 53",
+                      "    (the installer does, unless manage_firewalls = false)."]
+        lines += [f"  Clients reach {cfg.zone} and *.{cfg.zone} at those internal load balancer",
                   "    addresses, through your VPN or interconnect."]
         return "\n".join(lines)
     lines += [f"  Conditional forwarder: {cfg.zone} -> {ips}",

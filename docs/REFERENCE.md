@@ -1004,6 +1004,74 @@ re-signs every certificate over its next sweeps (one a minute). See
 [OPERATIONS.md](../OPERATIONS.md#certificates-from-your-own-ca) for rotation and
 a broken CA.
 
+### Certificates from cert-manager
+
+On GKE, a cluster whose PKI team runs
+[cert-manager](https://cert-manager.io/) can have it issue boxd's
+certificates through an existing issuer (Vault PKI, Google CAS, Venafi, AD CS,
+a CA `ClusterIssuer`, ...), with no intermediate for boxd and no ACME. It
+works with public and internal ingress.
+
+```toml
+[acme]
+ca = "cert-manager"
+issuer_name = "corp-ca"
+```
+
+| Key | Default | |
+|---|---|---|
+| `issuer_name` | required | the issuer boxd's `Certificate`s name |
+| `issuer_kind` | `"ClusterIssuer"` | `"ClusterIssuer"` or `"Issuer"` for `cert-manager.io`; an external issuer's kind otherwise (`"GoogleCASClusterIssuer"`) |
+| `issuer_group` | `"cert-manager.io"` | an external issuer's API group (`"cas-issuer.jetstack.io"`) |
+| `cert_namespace` | `"<[gke].namespace>-certs"` | where boxd's `Certificate`s and their `Secret`s live; not boxd's own namespace |
+| `duration_hours` | the issuer's | `spec.duration` of each certificate |
+| `renew_before_hours` | cert-manager's (a third of the lifetime) | `spec.renewBefore`; less than `duration_hours` |
+| `set_common_name` | `false` | also put the name in the subject CN, for issuers that refuse a CSR without one (Vault PKI with `require_cn`, some AD CS and Venafi templates). Names over 64 bytes are then refused |
+
+**What the issuer must allow.** `<zone>`, `*.<zone>` (the console, the API,
+every machine's default name) and `*.<machine>.<zone>` (each machine with a
+named proxy: `api.<machine>.<zone>`), each as the certificate's only DNS name.
+Wildcards are required. Each certificate has one name, so an issuer that
+limits SANs per request is fine.
+
+**How it works.** `boxd-control` (its leader) creates one `Certificate` per
+name in `cert_namespace`, named `boxd-cert-<hash>`, labelled
+`boxd.sh/managed-by=boxd-control` and annotated `boxd.sh/domain=<name>`; the
+same label and annotation go on the `Secret` through `spec.secretTemplate`.
+Every minute it lists both (two API calls) and stores a certificate in the
+cluster's state when the `Secret` holds new bytes: the first issuance, each
+renewal cert-manager makes, a manual rotation. The proxies pick it up within
+seconds. A machine that gets a named proxy is asked for at once; its HTTPS
+works once the issuer has signed. An hourly pass deletes the `Certificate`
+and `Secret` of a machine that is gone or has no named proxy any more. A
+`Certificate` cert-manager can't issue is logged by `boxd-control` with
+cert-manager's reason (`kubectl -n <cert_namespace> describe certificate`
+shows it too); the certificate already stored keeps being served.
+
+**Access.** `apply` gives `boxd-control` a ServiceAccount of its own and a
+Role in `cert_namespace` only: `certificates.cert-manager.io` (get, list,
+create, update, patch, delete) and `secrets` (get, list, delete). RBAC can't
+narrow Secrets by label, which is why the certificates have a namespace of
+their own: `boxd-control` has no access to the Secrets in boxd's namespace.
+A namespaced `Issuer` must be in `cert_namespace` (`apply` creates the
+namespace; create the `Issuer` there and apply again).
+
+**Checks.** `apply` refuses to start `boxd-control` on cert-manager unless the
+`certificates.cert-manager.io` CRD exists and the issuer does, and warns when
+the issuer isn't Ready.
+
+**Not available with cert-manager.** Org domains and custom domains (both
+need boxd to answer for names outside the zone): `boxd-ctl org set-domain`
+and `boxd-ctl domain add` are refused, and one added through the API stays
+pending with that reason. Ones that were active before the switch keep their
+certificates until those expire; nothing renews them.
+
+**Switching away.** With another `ca`, `apply` deletes `boxd-control`'s
+`Certificate`s and `Secret`s (by their label) once control runs the new
+setting, so cert-manager stops renewing them, and removes the Role and
+RoleBinding. `cert_namespace` itself is left: your `Issuer` may be there.
+Changing `cert_namespace` cleans the old one the same way.
+
 ---
 
 ## GKE
@@ -1047,7 +1115,9 @@ nameserver of the zone (`ns1` … `nsN`).
 | `internal_ips` | any free address | `internal` only: one address per edge, in the nodes' subnet |
 | `observability` | `true` | [Observability on GKE](#observability-on-gke) |
 | `dns_endpoint` | `false` | use GKE's IAM-gated DNS control-plane endpoint (`--dns-endpoint` on `get-credentials`; with `create`, enables external traffic on it) |
-| `manage_firewalls` | `true` | create boxd's four VPC firewall rules in the VPC's project (the host project on Shared VPC). Set `false` when a networking team manages host-project firewalls centrally |
+| `manage_firewalls` | `true` | create boxd's VPC firewall rules in the VPC's project (the host project on Shared VPC). Set `false` when a networking team manages host-project firewalls centrally |
+| `cloud_dns_forwarding` | `false` | `internal` only: a Cloud DNS private forwarding zone for the zone on the VPC: [Internal ingress](#internal-ingress) |
+| `cloud_dns_project` | the VPC's project | the project the forwarding zone goes in |
 | `analytics` | `true` | ClickHouse in the cluster for the console's usage graphs: [Usage graphs on GKE](#usage-graphs-on-gke) |
 | `analytics_disk_gb` | `100` | ClickHouse's pd-ssd disk; fixed once it exists |
 | `[gke.pools.system]` | `e2-standard-4`, a multiple of the zone count holding every control replica | `machine_type`, `nodes`. At least `control_replicas` nodes (one replica per node), a multiple of the zone count |
@@ -1087,7 +1157,7 @@ pool over it (16 without a key that lifts the limit).
   among its node locations. On Shared VPC, the installer reads the network
   and subnet from the host project (needs `compute.networks.get` and
   `compute.subnetworks.get` there), attaches internal load balancers to the
-  host subnet (`roles/compute.networkUser`), and creates boxd's four firewall
+  host subnet (`roles/compute.networkUser`), and creates boxd's firewall
   rules in the host project (`roles/compute.securityAdmin`) unless
   `manage_firewalls = false`.
 - **Private Google Access** on the node subnet while images come from
@@ -1138,7 +1208,10 @@ Shared VPC — unless `manage_firewalls = false`): the edges' public ports (TCP 
 RFC 1918 ranges); Google's health checkers to the edges; between boxd's pools
 UDP 6081 and TCP 7000-7002 (Raft), 7100, 8000, 9010 (the worker's gRPC, also
 live migration) and 9101-9105 (metrics); and the pod range to the edges and
-workers on those TCP ports and 9443. The pools carry network tags
+workers on those TCP ports and 9443. With `ingress = "internal"`, also Cloud
+DNS's forwarders (`35.199.192.0/19`) to the edges on TCP and UDP 53, so a
+private forwarding zone (yours, or `cloud_dns_forwarding`'s) reaches boxd-dns;
+with `manage_firewalls = false`, add that rule yourself. The pools carry network tags
 `<cluster>-system`, `<cluster>-edge` and `<cluster>-worker`.
 
 ### Internal ingress
@@ -1148,9 +1221,27 @@ balancer with global access enabled, using an address in the nodes' subnet
 (`internal_ips` pins them), for clients across regions on your Shared VPC,
 NCC Mesh, VPN or interconnect. Public CAs can't validate a zone
 served only inside the VPC, so it needs `[acme] ca = "local"`
-([TLS from your own CA](#tls-from-your-own-ca)). `apply` prints the
-conditional forwarder to set up on your resolvers: the zone → the edges'
-addresses.
+([TLS from your own CA](#tls-from-your-own-ca)) or `ca = "cert-manager"`
+([Certificates from cert-manager](#certificates-from-cert-manager)). `apply`
+prints the conditional forwarder to set up on your resolvers: the zone → the
+edges' addresses.
+
+`cloud_dns_forwarding = true` makes that forwarder on the VPC: a Cloud DNS
+private zone for the zone, bound to the cluster's VPC, forwarding privately
+to each edge's address (queries come from `35.199.192.0/19`, which the
+installer's firewall rule lets in). It's in the VPC's project (the host
+project on Shared VPC) unless `cloud_dns_project` names another. A private
+zone serves only the VPCs it's bound to: clients on a VPN or an interconnect
+still resolve through your corporate DNS, which must forward the zone, to a
+Cloud DNS inbound server policy on the VPC or to the edges directly; `apply`
+prints both. What it needs:
+
+- `dns.googleapis.com` on the zone's project. The installer enables it when
+  that is `[gcp].project`; on a Shared VPC host or another
+  `cloud_dns_project`, enable it there first.
+- `dns.managedZones.create` on the zone's project (`roles/dns.admin`), and
+  `dns.networks.bindPrivateDNSZone` on the VPC's project (`roles/dns.admin`
+  there too, or a custom role) for the account that runs `apply`.
 
 ### Observability on GKE
 

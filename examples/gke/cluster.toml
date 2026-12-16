@@ -53,6 +53,18 @@ contact_email = "ops@example.com"
 # instead (`./boxd-install providers set-tls-ca <cert.pem> <key.pem>`):
 # ca = "local"
 # dns_verify_resolver = "10.60.0.2"
+# Or from the cert-manager in this cluster, through your ClusterIssuer (Vault,
+# Google CAS, Venafi, ...), without an intermediate for boxd. It must allow
+# <zone>, *.<zone> and *.<machine>.<zone>; org and custom domains are not
+# available then (docs/REFERENCE.md "Certificates from cert-manager"):
+# ca = "cert-manager"
+# issuer_name = "corp-ca"
+# issuer_kind = "ClusterIssuer"           # or "Issuer" (in cert_namespace), or your external issuer's kind
+# issuer_group = "cert-manager.io"        # an external issuer's group, e.g. "cas-issuer.jetstack.io"
+# cert_namespace = "boxd-certs"           # default: <namespace>-certs; boxd's Certificates and Secrets
+# duration_hours = 720                    # default: the issuer's
+# renew_before_hours = 240                # default: cert-manager's (a third of the lifetime)
+# set_common_name = false                 # true for issuers that need a subject CN (Vault require_cn)
 
 [license]
 # Without a key: the free tier, 16 worker vCPUs in all. On GKE a worker pool
@@ -100,10 +112,16 @@ host_kernel = "boxd"
 # "public" puts each edge behind an external passthrough load balancer on a
 # static IP (every port boxd serves: 80, 443, 9443, 53, SSH 10000-30000,
 # exposed ports 40000-60000). "internal" uses internal ones in the VPC,
-# reached over your VPN or interconnect: set [acme] ca = "local", and forward
-# the zone to boxd-dns on your resolvers (apply prints how).
+# reached over your VPN or interconnect: set [acme] ca = "local" or
+# "cert-manager", and forward the zone to boxd-dns on your resolvers (apply
+# prints how).
 ingress = "public"
 # internal_ips = ["10.60.0.250", "10.60.0.251"]   # internal only; one per edge, default: any free
+# Internal only: a Cloud DNS private forwarding zone for the zone on the VPC,
+# forwarding to the edges (resolvers on VPN or interconnect still forward
+# themselves). In the VPC's project unless cloud_dns_project names another.
+# cloud_dns_forwarding = true
+# cloud_dns_project = "my-host-project"
 
 # cluster = "create" only. The nodes' subnet (inside 10/8), and GKE's pod and
 # service ranges, outside 10/8: the machines' pool is in there ([network]).
@@ -117,7 +135,7 @@ observability = true
 # Connect to GKE's IAM-gated DNS control-plane endpoint (*.gke.goog) instead
 # of the IP endpoint (with cluster = "create", enables external traffic on it).
 # dns_endpoint = true
-# Create boxd's four VPC firewall rules in the VPC's project (the host project
+# Create boxd's VPC firewall rules in the VPC's project (the host project
 # on Shared VPC). Set false if your networking team manages VPC firewalls.
 # manage_firewalls = false
 # ClickHouse for the console's usage graphs (each machine's CPU, memory and disk

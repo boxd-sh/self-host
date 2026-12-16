@@ -38,6 +38,12 @@ class FakeKube:
         self.calls: list[list[str]] = []
         self.ctl = []
         self.uid = 0
+        # Objects outside boxd's namespace, by (namespace, resource, name).
+        self.ns_objects: dict[tuple[str, str, str], dict] = {}
+        self.missing_crds: set[str] = set()
+        # (args, namespace) of every call that named another namespace.
+        self.ns_calls: list[tuple[list[str], str]] = []
+        self.applied: list[tuple[str, list[str]]] = []
 
     def add_worker_pod(self, i, images, annotations=None, node=None):
         self.uid += 1
@@ -55,10 +61,66 @@ class FakeKube:
         self.objects[("statefulset", "boxd-worker")] = {"spec": {"replicas": replicas},
                                                         "status": {"readyReplicas": replicas}}
 
-    def __call__(self, cfg, *args, check=True, quiet=True, input=None):
+    @staticmethod
+    def _labelled(obj: dict, sel: str) -> bool:
+        labels = obj.get("metadata", {}).get("labels", {})
+        return all(labels.get(k) == v for k, _, v in (t.partition("=") for t in sel.split(",")))
+
+    def _apply(self, args, ns):
+        """Like kubectl: a list whose objects name another namespace than --namespace is
+        refused. Records (namespace, kinds) of what it applies."""
+        with open(args[args.index("-f") + 1]) as fh:
+            items = json.load(fh)["items"]
+        for o in items:
+            other = o.get("metadata", {}).get("namespace")
+            if other and other != ns:
+                return fail(f'the namespace from the provided object "{other}" does not match '
+                            f'the namespace "{ns}"')
+        self.applied.append((ns, [o["kind"] for o in items]))
+        return ok()
+
+    def _other_ns(self, args, ns):
+        verb, resource = args[0], args[1]
+        if verb == "apply":
+            return self._apply(args, ns)
+        if verb == "get":
+            rest = args[2:]
+            name = rest[0] if rest and not rest[0].startswith("-") else None
+            if name is None:
+                sel = rest[rest.index("-l") + 1] if "-l" in rest else ""
+                items = [o for (n, r, _), o in self.ns_objects.items()
+                         if n == ns and r == resource and (not sel or self._labelled(o, sel))]
+                return ok(json.dumps({"items": items}))
+            obj = self.ns_objects.get((ns, resource, name))
+            if obj is None:
+                return fail(f'Error from server (NotFound): {resource} "{name}" not found')
+            return ok(json.dumps(obj))
+        if verb == "delete":
+            if args[2] == "-l":
+                gone = [k for k, o in self.ns_objects.items()
+                        if k[0] == ns and k[1] == resource and self._labelled(o, args[3])]
+                for k in gone:
+                    del self.ns_objects[k]
+                if not gone:
+                    return ok(f"No resources found in {ns} namespace.\n")
+                return ok("".join(f'{resource} "{k[2]}" deleted\n' for k in gone))
+            self.ns_objects.pop((ns, resource, args[2]), None)
+            return ok()
+        raise AssertionError(f"unexpected kubectl {args} in {ns}")
+
+    def __call__(self, cfg, *args, check=True, quiet=True, input=None, ns=None):
         args = list(args)
         self.calls.append(args)
         verb = args[0]
+        if ns is not None and ns != "boxd":
+            self.ns_calls.append((args, ns))
+            return self._other_ns(args, ns)
+        if verb == "delete" and len(args) > 3 and args[2] == "-l":
+            gone = [k for k, o in self.objects.items()
+                    if k[0] == args[1] and self._labelled(o, args[3])]
+            for k in gone:
+                del self.objects[k]
+            return ok("".join(f'{args[1]} "{k[1]}" deleted\n' for k in gone))
         if verb == "get":
             resource, rest = args[1], args[2:]
             name = rest[0] if rest and not rest[0].startswith("-") else None
@@ -67,6 +129,9 @@ class FakeKube:
             elif resource == "pods":
                 return ok(json.dumps({"items": list(self.pods.values())}))
             elif resource == "crd":
+                if name in self.missing_crds:
+                    return fail(f'Error from server (NotFound): customresourcedefinitions '
+                                f'"{name}" not found')
                 return ok("{}")
             elif name is None:
                 items = [o for (r, _), o in self.objects.items() if r == resource]
@@ -130,7 +195,9 @@ class FakeKube:
                 return ok("ctl ok\n")
         if verb == "logs":
             return ok(self.logs.get(args[1], ""))
-        if verb in ("apply", "rollout"):
+        if verb == "apply":
+            return self._apply(args, "boxd")
+        if verb == "rollout":
             return ok()
         raise AssertionError(f"unexpected kubectl {args}")
 
