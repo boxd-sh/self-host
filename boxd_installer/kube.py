@@ -721,12 +721,22 @@ def cert_manager_preflight(cfg) -> None:
             f"grants `use` to system:serviceaccount:{namespace(cfg)}:{kube_render.CONTROL_SA} "
             f"for {kind} {name}")
 
-def _delete_labelled_cert_resources(cfg, namespaces: list[str], resources: list[str]) -> None:
+def _zone_label_value(zone: str) -> str:
+    """Matches boxd-control's `boxd.sh/zone` label value (normalized zone when <= 63 chars
+    and valid as a K8s label value, else first 16 hex chars of sha256(zone))."""
+    z = zone.rstrip(".").lower()
+    if (z and len(z) <= 63 and z[0].isalnum() and z[-1].isalnum()
+            and all(c.isascii() and (c.islower() or c.isdigit() or c in "-.") for c in z)):
+        return z
+    return hashlib.sha256(z.encode()).hexdigest()[:16]
+
+def _delete_labelled_cert_resources(cfg, namespaces: list[str], resources: list[str],
+                                    selector_: str = CONTROL_CERTS) -> None:
     if not namespaces or not resources:
         return
     for ns in namespaces:
         for resource in resources:
-            res = kubectl(cfg, "delete", resource, "-l", CONTROL_CERTS, "--ignore-not-found",
+            res = kubectl(cfg, "delete", resource, "-l", selector_, "--ignore-not-found",
                           ns=ns, check=False)
             if res.returncode != 0:
                 raise InstallError(f"deleting boxd-control's {resource} in {ns} failed: "
@@ -746,18 +756,18 @@ def cert_manager_cleanup_legacy(cfg, namespaces: list[str]) -> None:
     _delete_labelled_cert_resources(cfg, namespaces, [CERTIFICATE_CRD, "secrets"])
 
 def cert_manager_cleanup(cfg, namespaces: list[str]) -> None:
-    """Delete boxd-control's CertificateRequests (and any legacy Certificates, then Secrets)
-    in `namespaces`, when the cluster leaves cert-manager, changes cert_namespace, or tears
-    down. Only what control labelled is touched. Raises on a failure, so the namespace stays
-    recorded and the next apply tries again."""
+    """Delete boxd-control's CertificateRequests (scoped to this cluster's zone so clusters
+    sharing a cert namespace never delete each other's requests) and any legacy Certificates
+    and Secrets in `namespaces`, when the cluster leaves cert-manager, changes cert_namespace,
+    or tears down. Raises on a failure, so the namespace stays recorded and the next apply
+    tries again."""
     if not namespaces:
         return
-    resources = []
     if _crd_exists(cfg, CERT_REQUEST_CRD):
-        resources.append(CERT_REQUEST_CRD)
+        cr_sel = f"{CONTROL_CERTS},boxd.sh/zone={_zone_label_value(cfg.zone)}"
+        _delete_labelled_cert_resources(cfg, namespaces, [CERT_REQUEST_CRD], selector_=cr_sel)
     if _crd_exists(cfg, CERTIFICATE_CRD):
-        resources += [CERTIFICATE_CRD, "secrets"]
-    _delete_labelled_cert_resources(cfg, namespaces, resources)
+        _delete_labelled_cert_resources(cfg, namespaces, [CERTIFICATE_CRD, "secrets"])
 
 def stale_cert_namespaces(cfg, state) -> list[str]:
     """Cert namespaces whose CertificateRequests nothing manages any more: the one the last

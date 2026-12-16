@@ -285,14 +285,19 @@ class Kube(unittest.TestCase):
         self.fake.ns_objects[(ns, kind, name)] = {"metadata": {"name": name, "labels": labels}}
 
     def test_cleanup_takes_only_what_control_labelled(self):
+        cfg = config.Config(gke_doc())
         ours = {"boxd.sh/managed-by": "boxd-control"}
-        self.managed("boxd-certs", kube.CERT_REQUEST_CRD, "boxd-cert-a-1234", ours)
+        ours_cr = {**ours, "boxd.sh/zone": cfg.zone}
+        other_cluster_cr = {**ours, "boxd.sh/zone": "other-cluster.example"}
+        self.managed("boxd-certs", kube.CERT_REQUEST_CRD, "boxd-cert-a-1234", ours_cr)
+        self.managed("boxd-certs", kube.CERT_REQUEST_CRD, "other-cluster-cr", other_cluster_cr)
         self.managed("boxd-certs", kube.CERTIFICATE_CRD, "boxd-cert-a", ours)
         self.managed("boxd-certs", "secrets", "boxd-cert-a", ours)
         self.managed("boxd-certs", "secrets", "corp-root", {})
         self.managed("boxd-certs", kube.CERTIFICATE_CRD, "theirs", {"app": "x"})
-        kube.cert_manager_cleanup(config.Config(gke_doc()), ["boxd-certs"])
-        self.assertEqual(sorted(k[2] for k in self.fake.ns_objects), ["corp-root", "theirs"])
+        kube.cert_manager_cleanup(cfg, ["boxd-certs"])
+        self.assertEqual(sorted(k[2] for k in self.fake.ns_objects),
+                         ["corp-root", "other-cluster-cr", "theirs"])
         logs = [str(c) for c in kube.log.call_args_list]
         self.assertEqual([ln for ln in logs if "cleanup" in ln],
                          ["call('cert-manager cleanup in boxd-certs: 1 "
@@ -301,7 +306,7 @@ class Kube(unittest.TestCase):
                           "certificates.cert-manager.io deleted')",
                           "call('cert-manager cleanup in boxd-certs: 1 secrets deleted')"])
         kube.log.reset_mock()
-        kube.cert_manager_cleanup(config.Config(gke_doc()), ["boxd-certs"])
+        kube.cert_manager_cleanup(cfg, ["boxd-certs"])
         self.assertFalse(any("cleanup" in str(c) for c in kube.log.call_args_list),
                          "nothing deleted, nothing said")
         # Legacy Certificates go before their Secrets (cert-manager would make a Secret again).
