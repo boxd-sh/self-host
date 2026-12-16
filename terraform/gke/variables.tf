@@ -98,12 +98,29 @@ variable "dns_endpoint" {
   type    = bool
   default = false
 }
-# Create boxd's four VPC firewall rules in the VPC's project (the host project
+# Create boxd's VPC firewall rules in the VPC's project (the host project
 # on Shared VPC). Set false when a networking team manages VPC firewalls outside
 # this installer.
 variable "manage_firewalls" {
   type    = bool
   default = true
+}
+# The cluster's DNS zone ([cluster].zone), for the Cloud DNS forwarding zone.
+variable "zone" {
+  type    = string
+  default = ""
+}
+# ingress = "internal": a Cloud DNS private forwarding zone for var.zone on the
+# VPC, forwarding to the edges' internal load balancers (dns.tf).
+variable "cloud_dns_forwarding" {
+  type    = bool
+  default = false
+}
+# The project the forwarding zone goes in; "" is the VPC's (the host project
+# on Shared VPC).
+variable "cloud_dns_project" {
+  type    = string
+  default = ""
 }
 # The Cloud Monitoring dashboard (gke_dashboard.py); "" makes none.
 variable "dashboard_json" {
