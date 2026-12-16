@@ -52,7 +52,10 @@ resource "google_project_service" "services" {
     "publicca.googleapis.com",         # ACME EAB minting for Google Trust Services
     "artifactregistry.googleapis.com", # images from Artifact Registry
     ], local.create ? ["cloudkms.googleapis.com"] : [],
-    var.observability ? ["monitoring.googleapis.com", "logging.googleapis.com"] : []
+    var.observability ? ["monitoring.googleapis.com", "logging.googleapis.com"] : [],
+    # The forwarding zone's API, when the zone is in this project (dns.tf); another
+    # project (a Shared VPC host) must have it enabled already.
+    var.cloud_dns_forwarding && local.dns_project == var.project ? ["dns.googleapis.com"] : []
   ))
   service            = each.value
   disable_on_destroy = false
@@ -233,6 +236,26 @@ resource "google_compute_firewall" "between_pools" {
   }
   allow {
     protocol = "icmp"
+  }
+}
+
+# ingress = "internal": Cloud DNS sends a private forwarding zone's queries
+# (forwarding_path = "private", dns.tf or your own) from 35.199.192.0/19, which
+# the RFC 1918 edge rule doesn't cover.
+resource "google_compute_firewall" "edge_cloud_dns" {
+  count         = var.manage_firewalls && local.internal ? 1 : 0
+  project       = local.network_project
+  name          = "${var.cluster_name}-edge-cloud-dns"
+  network       = local.network_link
+  source_ranges = ["35.199.192.0/19"]
+  target_tags   = [local.tags.edge]
+  allow {
+    protocol = "tcp"
+    ports    = ["53"]
+  }
+  allow {
+    protocol = "udp"
+    ports    = ["53"]
   }
 }
 

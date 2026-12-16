@@ -53,7 +53,7 @@ GCP_MOVED = {"zone": "[gke] zones", "vpc_cidr": "[gke] vpc_cidr",
 KEYS = {"cluster", "namespace", "zones", "admin_cidrs", "host_kernel", "ingress",
         "internal_ips", "vpc_cidr", "pods_cidr", "services_cidr", "observability",
         "analytics", "analytics_disk_gb", "dns_endpoint", "manage_firewalls",
-        "control_replicas", "pools"}
+        "control_replicas", "pools", "cloud_dns_forwarding", "cloud_dns_project"}
 CREATE_ONLY = ("admin_cidrs", "vpc_cidr", "pods_cidr", "services_cidr")
 POOLS = ("system", "edge", "worker")
 POOL_KEYS = {"system": {"machine_type", "nodes"}, "edge": {"machine_type", "nodes"},
@@ -87,6 +87,9 @@ SHIELDED_VM_POLICY = "compute.requireShieldedVm"
 EDGE_UDP_PORTS = ("53",)
 SSH_RANGE, EXPOSED_RANGE = "10000-30000", "40000-60000"
 RFC1918 = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+# Where Cloud DNS sends a private forwarding zone's queries from (forwarding_path = "private").
+CLOUD_DNS_FORWARDERS = "35.199.192.0/19"
+PROJECT_RE = re.compile(r"[a-z][-a-z0-9]{4,28}[a-z0-9]")
 
 def settings(doc: dict) -> dict:
     """[gke] with every default filled in. Pools: system defaults to the
@@ -97,7 +100,7 @@ def settings(doc: dict) -> dict:
     s = {"namespace": "boxd", "host_kernel": "boxd", "ingress": "public",
          "observability": True, "control_replicas": 3, "internal_ips": [],
          "analytics": True, "analytics_disk_gb": 100, "dns_endpoint": False,
-         "manage_firewalls": True,
+         "manage_firewalls": True, "cloud_dns_forwarding": False, "cloud_dns_project": "",
          "pods_cidr": DEFAULT_PODS, "services_cidr": DEFAULT_SERVICES,
          **{k: v for k, v in g.items() if k != "pools"}}
     s["zones"] = zones
@@ -291,10 +294,20 @@ def validate(doc: dict, errs: list[str]) -> None:
 
     if s["ingress"] == "internal":
         ca = doc.get("acme", {}).get("ca", DEFAULT_CA)
-        if ca != "local":
-            errs.append(f'[gke].ingress = "internal" requires [acme] ca = "local" (got {ca!r}): '
-                        "public CAs validate by querying boxd-dns from the internet, which an "
-                        "internal load balancer can't answer")
+        if ca not in ("local", "cert-manager"):
+            errs.append(f'[gke].ingress = "internal" requires [acme] ca = "local" or '
+                        f'"cert-manager" (got {ca!r}): public CAs validate by querying boxd-dns '
+                        "from the internet, which an internal load balancer can't answer")
+    if not isinstance(s["cloud_dns_forwarding"], bool):
+        errs.append("[gke].cloud_dns_forwarding must be true or false")
+    elif s["cloud_dns_forwarding"] and s["ingress"] != "internal":
+        errs.append('[gke].cloud_dns_forwarding is only for ingress = "internal": a public '
+                    "cluster's zone is delegated to its nameservers instead")
+    dp = s["cloud_dns_project"]
+    if dp != "" and not (isinstance(dp, str) and PROJECT_RE.fullmatch(dp)):
+        errs.append(f"[gke].cloud_dns_project must be a GCP project id, got {dp!r}")
+    elif dp and not s["cloud_dns_forwarding"]:
+        errs.append("[gke].cloud_dns_project is only for cloud_dns_forwarding = true")
     ips = g.get("internal_ips")
     if ips is not None:
         if s["ingress"] != "internal":
@@ -703,6 +716,13 @@ def record(cfg, state) -> None:
     g.update(cluster=s["cluster"], namespace=s["namespace"], controls=s["control_replicas"],
              edges=s["pools"]["edge"]["nodes"], local_ssd=s["pools"]["worker"]["local_ssd"],
              workers=s["pools"]["worker"]["nodes"])
+    from .. import config as _config
+    if cfg.acme_ca == "cert-manager":
+        # Where boxd-control's Certificates and Secrets are, for the cleanup when the
+        # namespace changes or the cluster leaves cert-manager (kube.cert_manager_cleanup).
+        g["cert_namespace"] = _config.cert_manager_settings(cfg.doc)["cert_namespace"]
+    else:
+        g.pop("cert_namespace", None)
     if s["analytics"] and not cfg.table("analytics"):
         # ClickHouse's disk exists from now on, and keeps its size (prune leaves it).
         g["analytics_disk_gb"] = s["analytics_disk_gb"]
@@ -775,6 +795,9 @@ def tfvars(cfg, state, live_workers: int | None = None, facts: dict | None = Non
         "observability": s["observability"],
         "dns_endpoint": s["dns_endpoint"],
         "manage_firewalls": s["manage_firewalls"],
+        "zone": cfg.zone,
+        "cloud_dns_forwarding": s["cloud_dns_forwarding"],
+        "cloud_dns_project": s["cloud_dns_project"],
         # The Cloud Monitoring dashboard terraform creates ("" = none).
         "dashboard_json": _dashboard(cfg, s, parsed[2] or cfg.name) if s["observability"] else "",
         "enable_backups": cfg.cloud.get("auto_backups", True),
