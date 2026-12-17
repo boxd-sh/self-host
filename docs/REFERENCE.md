@@ -1470,6 +1470,14 @@ the console, the CLI your users download, and VM templates. Services restart
 only where something actually changed, and `site.yml` converges control nodes
 last with `serial: 1`, so replicas upgrade before the leader.
 
+On hosts (not GKE), a worker restart also replaces the worker's warm pool
+(`boxd-vmm-pool`, the VMMs it keeps started for new machines). Its waiting
+VMMs stop, and the restarted worker starts a new pool from the release now
+installed, with the current `[worker] warm_slots`. Running machines are not
+touched. Installers before this left the old pool running until the host
+rebooted, so a new release's VMM and a changed `warm_slots` didn't take
+effect until then.
+
 Machine specs (a machine created, restored or forked with a spec, and changes
 to a machine's spec) need every node on a release that has them: a node on an
 older release would miss what they record, for good. boxd keeps them behind a
@@ -1892,6 +1900,7 @@ with bucket storage (with such a key, `latest` is one).
 [storage_engine]                       # every worker runs the engine
 # default_vm_storage = "bucket"        # new machines: "bucket" (default) or "file"
 # hibernation_blobs = "uploads"        # "uploads" (default), "auto" or "off"
+# layer_gc = true                      # delete unreferenced disk layers from the bucket (default false)
 # ram_cache_gib = 32                   # boxd's defaults otherwise
 # hibernated_ram_keep_hours = 24
 # copy_mib_per_sec = 256
@@ -1902,6 +1911,15 @@ with bucket storage (with such a key, `latest` is one).
 `default_vm_storage = "bucket"` needs `[license] key_file`. `backends`, `dir`,
 `config` and `prefix` are the installer's to set, and the store's fields
 belong in the providers config (below).
+
+`layer_gc = true` turns on boxd's bucket GC of disk layers for the whole
+cluster. A disk layer that no machine, snapshot or checkpoint uses any more
+loses its index object in the bucket, and its record in the cluster's catalog
+goes. Without it those records only pile up, and every cleanup pass reads them
+all. The layers' data chunks stay in the bucket. Off by default, since it
+deletes objects: `apply` sets the switch whenever it differs from this line,
+so removing the line turns it off again. No worker restarts. It needs a
+release with the GC; an older one makes `apply` stop with a message.
 
 **What `apply` does.**
 1. Before terraform: refuses a bundle without the engine (its manifest lists
