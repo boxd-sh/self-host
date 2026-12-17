@@ -546,6 +546,9 @@ def _validate_nodes_and_network(doc: dict, cloud: str, mod, errs: list[str]) -> 
         if "admin" in str(n.get("roles")):
             errs.append(f"{nm}: the admin role is not supported on a self-hosted cluster")
         is_worker = any(r.partition(":")[0] == "worker" for r in n.get("roles", []))
+        if "warm_slots" in n and not _whole(n["warm_slots"], 0):
+            errs.append(f"{nm}: warm_slots must be a whole number, 0 or more, got "
+                        f"{n['warm_slots']!r}")
         # Given hosts (no terraform): the adapter checks their disks.
         if mod.TF_DIR is not None:
             disk = n.get("data_disk")
@@ -625,6 +628,13 @@ def _validate_nodes_and_network(doc: dict, cloud: str, mod, errs: list[str]) -> 
     if len(consoles) > 1:
         errs.append(f"at most one console node supported, got {consoles}")
 
+# [worker] VMM starts at once, and of those the respawns of a worker's start (boxd 1 to 64).
+SPAWN_KEYS = ("spawn_concurrency", "respawn_concurrency")
+
+def _whole(v, lo: int, hi: int | None = None) -> bool:
+    """An integer (not a bool) from lo to hi."""
+    return isinstance(v, int) and not isinstance(v, bool) and v >= lo and (hi is None or v <= hi)
+
 def _validate_worker_and_services(doc: dict, cloud: str, mod, errs: list[str]) -> None:
     """[worker], [acme] and [automations]: the same on every target."""
     tcf = doc.get("worker", {}).get("tc_filters")
@@ -645,6 +655,15 @@ def _validate_worker_and_services(doc: dict, cloud: str, mod, errs: list[str]) -
             dns_upstream(wk["dns_upstream"])
         except ValueError as e:
             errs.append(f"[worker].dns_upstream: {e}")
+
+    # boxd's own checks (WorkerConfig::validate, the u32 of warm_slots): out of range, boxd
+    # refuses to start the worker, in the middle of an apply.
+    for k in SPAWN_KEYS:
+        if k in wk and not _whole(wk[k], 1, 64):
+            errs.append(f"[worker].{k} must be a whole number from 1 to 64, got {wk[k]!r}")
+    if "warm_slots" in wk and not _whole(wk["warm_slots"], 0):
+        errs.append(f"[worker].warm_slots must be a whole number, 0 or more, got "
+                    f"{wk['warm_slots']!r}")
 
     if "acme" not in doc:
         errs.append('[acme] required: contact_email (public CAs), ca = "local", or '

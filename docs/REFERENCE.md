@@ -1470,6 +1470,14 @@ the console, the CLI your users download, and VM templates. Services restart
 only where something actually changed, and `site.yml` converges control nodes
 last with `serial: 1`, so replicas upgrade before the leader.
 
+On hosts (not GKE), a worker restart also replaces the worker's warm pool
+(`boxd-vmm-pool`, the VMMs it keeps started for new machines). Its waiting
+VMMs stop, and the restarted worker starts a new pool from the release now
+installed, with the current `[worker] warm_slots`. Running machines are not
+touched. Installers before this left the old pool running until the host
+rebooted, so a new release's VMM and a changed `warm_slots` didn't take
+effect until then.
+
 Machine specs (a machine created, restored or forked with a spec, and changes
 to a machine's spec) need every node on a release that has them: a node on an
 older release would miss what they record, for good. boxd keeps them behind a
