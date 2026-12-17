@@ -13,7 +13,30 @@
     daemon_reload: true
   when: boxd_private_service_bounds | length > 0
 
-- name: restart boxd service
+# A worker restart is these two, in this order: handlers run in the order they are listed here,
+# whatever order they were notified in.
+#
+# boxd-worker's unit is KillMode=process, so a restart alone leaves the boxd-vmm-pool supervisor
+# running, and the restarted worker reuses it with the arguments it was started with. Without the
+# first handler, a new release's boxd-vmm-pool and boxd-vmm never run, and a warm_slots or
+# nested_virt change never takes effect, until the host reboots. boxd's own deploy does the same
+# before every worker restart (scripts/deploy/recycle-pool.sh in azin-tech/boxd).
+#
+# Only the supervisor is killed, and its warm slots go with it. A machine's VMM leaves the pool
+# when it is handed out, so running machines are untouched, and no boxd-vmm is ever killed by
+# name. The pattern is anchored: the worker starts the supervisor as /usr/local/bin/boxd-vmm-pool
+# (from its own directory), and no other command line starts with that. The running worker
+# doesn't start another pool when it loses this one; the restart below starts a new one from the
+# binary now on disk, with the current worker.toml.
+- name: retire the warm pool
+  command: pkill -f '^/usr/local/bin/boxd-vmm-pool'
+  register: boxd_pool_retired
+  changed_when: boxd_pool_retired.rc == 0
+  failed_when: boxd_pool_retired.rc not in [0, 1]
+  listen: restart boxd service
+
+- name: restart boxd-worker
   systemd:
     name: boxd-worker
     state: restarted
+  listen: restart boxd service

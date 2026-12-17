@@ -145,7 +145,22 @@ default_auto_suspend_secs = 900          # idle VMs suspend after 15 min
 default_auto_hibernate_secs = 1800
 
 [worker]
+# VMMs each worker keeps started and waiting, so a create, wake or restore
+# doesn't wait for one to start. About 24 MB of RAM each while they wait (a
+# guest's memory is taken only once a machine uses the VMM). A [[nodes]]
+# entry can set it per worker.
 warm_slots = 2
+# VMM starts (cold boots, wakes, restores, respawns) a worker runs at once,
+# 1 to 64. 16 by default; releases before mid-December 2026 default to 1, one
+# at a time, which caps a worker at about 20 new machines a second however
+# large it is.
+# spawn_concurrency = 16
+# Of those, the respawns a worker makes when it starts and finds machines
+# without a VMM (after a host reboot or a crash), 1 to 64, one at a time by
+# default. More boots them sooner but loads the host, and a guest slowed past
+# the 90 s boot watchdog is rebooted, then marked failed. Older releases
+# ignore it.
+# respawn_concurrency = 1
 # true lets the VMs your users run start VMs of their own (KVM inside a boxd
 # VM). That is separate from the nested virtualization the installer turns on
 # for the worker instance itself, which is always on. Leave it off unless
