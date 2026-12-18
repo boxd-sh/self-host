@@ -688,6 +688,18 @@
     mode: preserve
   notify: restart boxd service
 
+# The coding agent daemon behind `boxd agent` and the SDKs' agents: the worker serves it to
+# machines (/v1/agentd) and pushes it into isolated ones. The worker reads it once at its start,
+# so a change restarts it; a machine takes the new one at its next boot. A bundle from before
+# coding agents has no bin/boxd-agentd, and then there is nothing to copy.
+- name: Copy boxd-agentd (in-VM coding agent daemon)
+  boxd_copy:
+    src: "{{ boxd_release_dir }}/boxd-agentd"
+    dest: "{{ boxd_data_dir }}/sdk/boxd-agentd"
+    mode: preserve
+  when: lookup('ansible.builtin.fileglob', boxd_release_dir ~ '/boxd-agentd') | length > 0
+  notify: restart boxd service
+
 # [windows] (boxd_installer/windows.py): the UEFI firmware Windows machines boot, at [paths]
 # firmware's default, and the Windows builds of the in-VM CLIs, which a Windows machine's agent
 # installs from the worker, when the release has them. The worker hashes the firmware and reads
