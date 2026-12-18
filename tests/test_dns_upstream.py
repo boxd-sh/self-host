@@ -44,7 +44,9 @@ class Format(unittest.TestCase):
                            (["10.0.0.2", "a.com=1.1.1.1", "A.com.=2.2.2.2"], "given twice"),
                            (["10.0.0.2", "x y=1.1.1.1"], "not a DNS name"),
                            (["10.0.0.2", ""], "empty entry"),
-                           (["10.0.0.2:0"], "bad port")):
+                           (["10.0.0.2:0"], "bad port"),
+                           (["10.0.0.2:\u096b\u0969"], "bad port"),
+                           (["10.0.0.2:\u00b2"], "bad port")):
             with self.assertRaisesRegex(ValueError, why, msg=repr(value)):
                 config.dns_upstream(value)
 

@@ -375,7 +375,7 @@ def resolver_addr(value) -> str:
     except ValueError:
         raise ValueError(f"{value!r} is not an IP address (a resolver hostname "
                          "would need resolving before it can resolve)") from None
-    if not port.isdigit() or not 0 < int(port) < 65536:
+    if not (port.isascii() and port.isdigit()) or not 0 < int(port) < 65536:
         raise ValueError(f"bad port in {value!r}")
     return f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
 
