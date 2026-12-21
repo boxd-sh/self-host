@@ -311,6 +311,10 @@ class Ssm(unittest.TestCase):
         with open(os.path.join(d, "worker.template.toml")) as fh:
             self.assertEqual(fh.read(), big)
 
+    def test_an_empty_value_is_refused_before_anything_is_written(self):
+        with self.assertRaisesRegex(InstallError, r"empty values \(a, c\)"):
+            worker_pools.ssm_parameters({"a": "", "b": "x", "c": ""})
+
     def test_prefix(self):
         self.assertEqual(worker_pools.ssm_prefix("c", "abc"), "/boxd/c/worker/specs/abc/")
 
@@ -491,6 +495,11 @@ class Render(RenderBase):
         self.assertIn("bucket.toml", v)
         for need in ("join-token", "egress-ca.pem", "egress-ca.key", "ksm", "worker.env"):
             self.assertIn(need, v)
+        # SSM refuses an empty value: none, also without [worker] dns_upstream.
+        self.assertIsNone(r.dns_upstream())
+        self.assertEqual(v["worker.env"], "# no environment for boxd-worker\n")
+        self.assertEqual([k for k, val in v.items() if not val], [])
+        worker_pools.ssm_parameters(v)
 
     def test_set_spec_args(self):
         p = worker_pools.pool(config.Config(pool_doc()))

@@ -27,6 +27,7 @@ import json
 import re
 
 from . import config, private_services
+from .util import InstallError
 
 # The pool's own keys (the instance and its image).
 POOL_KEYS = {"name", "machine_type", "data_disk_gb", "data_disk", "boot_disk_gb", "ami",
@@ -427,8 +428,9 @@ def spec_values(renderer, p: dict) -> dict[str, str]:
         "data-disk": "instance-store" if p["data_disk"] == INSTANCE_STORE else "ebs",
         "swap-gb": " ".join(str(g) for g in p["swap_gb"]),
         "ksm": "true" if cfg.table("worker").get("ksm") else "false",
+        # Never empty: SSM refuses an empty value. A comment is a valid EnvironmentFile.
         "worker.env": (f"BOXD_DNS_UPSTREAM={u}\n" if (u := renderer.dns_upstream()) is not None
-                       else ""),
+                       else "# no environment for boxd-worker\n"),
     }
     if store := renderer.storage_store():
         from . import toml_emit
@@ -468,7 +470,11 @@ def ssm_prefix(cluster: str, bhash: str) -> str:
 
 def ssm_parameters(values: dict[str, str]) -> dict[str, str]:
     """The SSM parameters (relative names) holding `values`: a value of more
-    than SSM_CHUNK bytes as <name>.0, <name>.1, ... in order."""
+    than SSM_CHUNK bytes as <name>.0, <name>.1, ... in order. SSM refuses an
+    empty value, so one is an error here, before anything is written."""
+    if empty := sorted(name for name, value in values.items() if not value):
+        raise InstallError(f"worker pools: the spec has empty values ({', '.join(empty)}), "
+                           "which SSM Parameter Store refuses")
     out = {}
     for name, value in sorted(values.items()):
         data = value.encode()
