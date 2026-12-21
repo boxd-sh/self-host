@@ -3,9 +3,9 @@
 # the plan before any instance is created or resized.
 
 locals {
-  worker_types = toset([
+  worker_types = toset(concat([
     for n in var.nodes : local.instance_types[n.name] if contains(n.roles, "worker")
-  ])
+  ], [for p in var.worker_pools : p.machine_type]))
   worker_specs = {
     for t, d in data.aws_ec2_instance_type.worker : t => {
       vcpu      = d.default_vcpus

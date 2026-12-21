@@ -24,6 +24,8 @@ Environment=BOXD_TEMPLATE_WARMUP_ANTHROPIC_KEY={{ boxd_template_warmup_anthropic
 {% if boxd_dns_upstream | default('') %}
 Environment=BOXD_DNS_UPSTREAM={{ boxd_dns_upstream }}
 {% endif %}
+# A [[worker_pools]] worker's environment, written at its first boot (its spec's worker.env).
+EnvironmentFile=-/etc/boxd/worker.env
 {% endif %}
 ExecStart=/usr/local/bin/{{ boxd_binary }} --config={{ boxd_config_dir }}/{{ boxd_role_name }}.toml
 Restart=always

@@ -710,6 +710,7 @@ class ApplyOrder(unittest.TestCase):
              mock.patch.object(apply, "log"), contextlib.redirect_stdout(io.StringIO()):
             apply.assets.computer_image.return_value = ("computer", "v1")
             apply.State.return_value.load_providers.return_value = {}
+            apply.State.return_value.data = {}
             apply.State.return_value.removed_members.return_value = {}
             apply.license.free_tier_warnings.return_value = []
             apply.license.key_path.return_value = os.path.join(d, "license.key")

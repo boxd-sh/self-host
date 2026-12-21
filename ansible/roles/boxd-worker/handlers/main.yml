@@ -40,3 +40,4 @@
     name: boxd-worker
     state: restarted
   listen: restart boxd service
+  when: not (boxd_image_build | bool)

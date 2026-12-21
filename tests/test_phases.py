@@ -37,12 +37,12 @@ class Order(unittest.TestCase):
                                       ("state", "key", "removals", "assets", "storage"))
         self.assertEqual([c[0] for c in calls.mock_calls], names)
         cfg = calls._preflight.call_args.args[0]
-        calls._infrastructure.assert_called_once_with(cfg, "args", "state", "removals")
+        calls._infrastructure.assert_called_once_with(cfg, "args", "state", "removals", "assets")
         calls._render_configs.assert_called_once_with(cfg, "args", "state", "tf_out", "assets")
         calls._converge.assert_called_once_with(cfg, "args", "state", "renderer", "storage",
                                                 "assets")
         calls._finish.assert_called_once_with(cfg, "args", "state", "renderer", "key", "storage",
-                                              "assets")
+                                              "assets", tf_out="tf_out")
         self.assertEqual(logs, [f"phase {i}/5, {p}" for i, p in enumerate(apply.PHASES, 1)])
 
     def test_gke(self):

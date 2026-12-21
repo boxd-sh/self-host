@@ -35,6 +35,7 @@
     # worker.toml holds the egress CA key: 0600 (boxd_config_mode).
     mode: "{{ boxd_config_mode | default('0640') }}"
   notify: restart boxd service
+  when: not (boxd_image_build | bool)
 
 - name: "Install {{ boxd_service }} systemd unit"
   template:

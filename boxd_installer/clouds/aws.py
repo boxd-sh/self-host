@@ -176,6 +176,7 @@ def network_errors(aws: dict, describe=None) -> list[str]:
             subnet_tables[sid] = next((t for t in tables if any(
                 a.get("SubnetId") == sid for a in t.get("Associations", []))), main)
     errs = []
+    errs += _worker_subnet_errors(aws, tables, main, subnet_tables, describe)
     for label, need_igw in (("private", False), ("public", True)):
         sid = aws.get(f"{label}_subnet_id")
         if sid is None:
@@ -201,6 +202,37 @@ def network_errors(aws: dict, describe=None) -> list[str]:
                     "use the VPC's resolver")
     if aws.get("bucket_access") == "vpc":
         errs += _endpoint_errors(aws, subnet_tables, describe)
+    return errs
+
+def _worker_subnet_errors(aws: dict, tables: list, main, subnet_tables: dict,
+                         describe) -> list[str]:
+    """[aws] worker_subnet_ids: in vpc_id's VPC, each with a default route
+    (the instances download nothing at boot, but their machines go out to
+    the internet). Their route tables join subnet_tables, for the S3
+    endpoint check."""
+    ids = aws.get("worker_subnet_ids") or []
+    if not ids:
+        return []
+    errs = []
+    subs = _read(describe, aws["region"], "the worker subnets", "describe-subnets",
+                 "--subnet-ids", *ids)["Subnets"]
+    found = {x["SubnetId"]: x for x in subs}
+    for sid in ids:
+        sub = found.get(sid)
+        if sub is None:
+            errs.append(f"[aws].worker_subnet_ids: {sid} not found")
+            continue
+        if sub["VpcId"] != aws["vpc_id"]:
+            errs.append(f"[aws].worker_subnet_ids: {sid} is in {sub['VpcId']}, not vpc_id "
+                        f"{aws['vpc_id']}")
+            continue
+        table = next((t for t in tables if any(a.get("SubnetId") == sid
+                                               for a in t.get("Associations", []))), main)
+        subnet_tables[sid] = table
+        if not any(r.get("DestinationCidrBlock") == "0.0.0.0/0" and r.get("State") != "blackhole"
+                   for r in (table or {}).get("Routes", [])):
+            errs.append(f"[aws].worker_subnet_ids: {sid}'s route table has no 0.0.0.0/0 route "
+                        "(add one to a NAT gateway)")
     return errs
 
 def _read(describe, region: str, what: str, *args: str) -> dict:
@@ -318,6 +350,7 @@ def validate(doc: dict, errs: list[str]) -> None:
             errs.append('[aws].storage_bucket_type = "express" is for the bucket the installer '
                         "makes: it needs [storage_engine], and auto_storage_bucket not false "
                         "(your own directory bucket goes in `providers edit` with s3_express = true)")
+    _validate_worker_subnets(doc, errs)
     max_name = BUCKET_NAME_MAX - len(f"-backups-{'0' * ACCOUNT_ID_LEN}-{aws['region']}")
     if len(doc["cluster"]["name"]) > max_name:
         errs.append(f"[cluster].name must be <= {max_name} chars in {aws['region']} (the "
@@ -353,6 +386,78 @@ def validate(doc: dict, errs: list[str]) -> None:
             errs.append(f"{nm}: internal_ip {addr} is AWS-reserved (first four and last "
                         f"address of {sub})")
 
+def _validate_worker_subnets(doc: dict, errs: list[str]) -> None:
+    """[aws] worker_subnets (a VPC apply makes) or worker_subnet_ids (an
+    existing VPC): more subnets, in other availability zones, that a
+    [[worker_pools]] pool launches in besides the private subnet, so a zone
+    out of capacity doesn't stop it."""
+    aws = doc["aws"]
+    pools = bool(doc.get("worker_pools"))
+    for k in ("worker_subnets", "worker_subnet_ids"):
+        if k in aws and not pools:
+            errs.append(f"[aws].{k} is for [[worker_pools]]: there is none")
+    if "worker_subnet_ids" in aws:
+        ids = aws["worker_subnet_ids"]
+        if "vpc_id" not in aws:
+            errs.append("[aws].worker_subnet_ids is for an existing VPC (vpc_id); in the VPC "
+                        "apply makes, use worker_subnets = [{ availability_zone, cidr }]")
+        elif not (isinstance(ids, list) and all(isinstance(i, str) and i.startswith("subnet-")
+                                                for i in ids)):
+            errs.append('[aws].worker_subnet_ids must be a list of subnet ids, e.g. '
+                        '["subnet-0123456789abcdef0"]')
+        elif aws.get("private_subnet_id") in ids or len(set(ids)) != len(ids):
+            errs.append("[aws].worker_subnet_ids lists the private subnet or a subnet twice: "
+                        "the private subnet is always used, list only the others")
+    if "worker_subnets" not in aws:
+        return
+    subs = aws["worker_subnets"]
+    if "vpc_id" in aws:
+        errs.append("[aws].worker_subnets is for the VPC apply makes; in an existing VPC "
+                    "(vpc_id), list your subnets' ids in worker_subnet_ids")
+        return
+    if not (isinstance(subs, list) and all(isinstance(x, dict) for x in subs)):
+        errs.append('[aws].worker_subnets must be a list of { availability_zone = "...", '
+                    'cidr = "..." } tables')
+        return
+    try:
+        vpc = ipaddress.ip_network(aws["vpc_cidr"])
+        taken = [ipaddress.ip_network(aws[k]) for k in ("public_subnet_cidr",
+                                                        "private_subnet_cidr")]
+    except (KeyError, ValueError):
+        return
+    zones = set()
+    for i, x in enumerate(subs):
+        where = f"[aws].worker_subnets[{i}]"
+        extra = set(x) - {"availability_zone", "cidr"}
+        if extra:
+            errs.append(f"{where}: unknown key(s) {', '.join(sorted(extra))}")
+        az = x.get("availability_zone")
+        if not (isinstance(az, str) and az.startswith(aws["region"])):
+            errs.append(f"{where}.availability_zone must be a zone of {aws['region']}, e.g. "
+                        f'"{aws["region"]}b"')
+        elif az == aws["availability_zone"] or az in zones:
+            errs.append(f"{where}.availability_zone {az} already has a subnet for the pool: "
+                        "one per zone, the private subnet's zone included")
+        else:
+            zones.add(az)
+        try:
+            net = ipaddress.ip_network(x.get("cidr"))
+        except (ValueError, TypeError) as e:
+            errs.append(f"{where}.cidr: {e}")
+            continue
+        if net.version != 4 or not net.subnet_of(vpc):
+            errs.append(f"{where}.cidr {net} is outside vpc_cidr {vpc}")
+        elif any(net.overlaps(t) for t in taken):
+            errs.append(f"{where}.cidr {net} overlaps another subnet of the VPC")
+        elif net.prefixlen > 26:
+            errs.append(f"{where}.cidr {net} is too small for a pool (a /26 or larger)")
+        taken.append(net)
+
+def worker_subnets(aws: dict) -> list[dict]:
+    """[aws] worker_subnets, for terraform (a VPC apply makes)."""
+    return [{"availability_zone": x["availability_zone"], "cidr": x["cidr"]}
+            for x in aws.get("worker_subnets", [])]
+
 def _network_tfvars(aws: dict) -> dict:
     """The VPC terraform makes, or with vpc_id the existing one's ids."""
     if "vpc_id" in aws:
@@ -374,6 +479,9 @@ def tfvars(cfg, state, nodes: list[dict]) -> dict:
         "enable_storage_bucket": _auto_storage(cfg.doc),
         "storage_bucket_express": storage_express(cfg.doc),
         "nodes": nodes,
+        "state_bucket": cfg.cloud["state_bucket"],
+        "worker_subnets": worker_subnets(cfg.cloud),
+        "worker_subnet_ids": list(cfg.cloud.get("worker_subnet_ids", [])),
     }
 
 def _resolve_ami(cfg) -> str:

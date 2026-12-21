@@ -32,6 +32,7 @@
 - name: Set hostname
   hostname:
     name: "{{ inventory_hostname }}"
+  when: not (boxd_image_build | bool)
 
 - name: Map hostname in /etc/hosts (silences sudo reverse-lookup warning)
   lineinfile:
@@ -39,6 +40,7 @@
     regexp: '^127\.0\.1\.1\s'
     line: "127.0.1.1 {{ inventory_hostname }}"
     state: present
+  when: not (boxd_image_build | bool)
 
 - name: Create boxd group
   group:

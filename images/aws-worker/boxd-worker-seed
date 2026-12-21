@@ -1,0 +1,36 @@
+#!/bin/bash
+# boxd-worker-seed: copy the release's data files from the image's seed
+# (/usr/share/boxd/seed) onto the data disk (/mnt/boxd-data), and unpack the
+# automations registry when it changed. Run at every boot by
+# boxd-worker-bootstrap and after an in-place upgrade (upgrade.sh), which
+# replaces the seed first. Only files the seed has are written.
+set -euo pipefail
+SEED=/usr/share/boxd/seed
+DATA=/mnt/boxd-data
+STATE_DIR=/var/lib/boxd
+
+mountpoint -q "$DATA" || { echo "boxd-worker-seed: $DATA is not mounted" >&2; exit 1; }
+cp -a --no-preserve=timestamps "$SEED"/. "$DATA"/
+for d in "$DATA" "$DATA/raft" "$DATA/images" "$DATA/vms" "$DATA/kernels" "$DATA/sdk"; do
+  install -d -o boxd -g boxd -m 0755 "$d"
+done
+
+# The registry as roles/boxd-worker unpacks it: per version, swapped in, older
+# versions kept (machines reference them).
+reg=$DATA/automations-registry.tar.gz
+stamp=$STATE_DIR/automations/.registry-sha256
+if [ -e "$reg" ]; then
+  sum=$(sha256sum "$reg" | cut -d' ' -f1)
+  if [ "$(cat "$stamp" 2>/dev/null)" != "$sum" ]; then
+    incoming=$STATE_DIR/automations/.registry-incoming
+    rm -rf "$incoming"
+    mkdir -p "$incoming" "$STATE_DIR/automations/registry"
+    tar -xzf "$reg" -C "$incoming"
+    for v in "$incoming"/*; do
+      rm -rf "$STATE_DIR/automations/registry/$(basename "$v")"
+      mv "$v" "$STATE_DIR/automations/registry/"
+    done
+    rm -rf "$incoming"
+    echo "$sum" >"$stamp"
+  fi
+fi

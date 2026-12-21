@@ -81,7 +81,12 @@ case "${BOXD_RELEASES_URL:-}" in
 esac
 
 case "${1:-}" in
-    gcloud|aws|terraform|ansible|ansible-playbook|ssh|kubectl) exec docker run "${args[@]}" "$IMAGE" "$@" ;;
+    # The installer's own aws commands ([[worker_pools]]); any other `aws ...` is the AWS CLI.
+    aws) case "${2:-}" in
+             build-ami|terminate-pool-instances) exec docker run "${args[@]}" "$IMAGE" ./install.py "$@" ;;
+             *) exec docker run "${args[@]}" "$IMAGE" "$@" ;;
+         esac ;;
+    gcloud|terraform|ansible|ansible-playbook|ssh|kubectl) exec docker run "${args[@]}" "$IMAGE" "$@" ;;
     shell) shift; exec docker run "${args[@]}" "$IMAGE" bash "$@" ;;
     # The release's Windows image kit from the tools image, then the build on this host, which
     # needs its /dev/kvm and Docker (boxd_installer/windows-image-build.sh).

@@ -1824,6 +1824,166 @@ install. On the clouds, check your vCPU quota first. The same applies to an extr
 nameserver. Control nodes are the exception: they are raft voters, so keep
 the count odd (1, 3, 5) and add them one at a time.
 
+### Worker pools (AWS)
+
+A worker pool is a set of identical EC2 workers that boxd starts and stops by
+itself. `boxd-autoscaler` runs next to every control node and acts while its
+control leads: when the cluster runs short of free memory it launches a
+worker, and when it has more than it needs it moves the machines off one
+worker and terminates it. A pool worker boots a worker image built for your
+cluster, reads its configuration from SSM Parameter Store and enrolls itself
+with the control nodes; nothing logs into it to install anything.
+
+Requirements, which `validate` checks:
+
+- `[aws]`, and only one `[[worker_pools]]` table.
+- `[network] mode = "routed"` ([Network modes](#network-modes)).
+- `[storage_engine]` with `default_vm_storage = "bucket"` and
+  `hibernation_blobs = "auto"` ([Bucket storage](#bucket-storage-storage_engine)):
+  a pool worker's machines live in the bucket, so they can move off a worker
+  being retired.
+- A license key with `unlimited-worker-vcpus` and `bucket-storage`.
+- An Intel 8i type (`m8i`, `c8i`, `r8i`, or `m8id`/`c8id`/`r8id` with
+  `data_disk = "instance-store"`), not `.metal` and not `-flex`. Those have
+  nested virtualization on a virtual instance; AMD and Graviton types don't.
+- No `[windows]`.
+- At most 15 proxies, and static workers' node ids under 118: pool workers
+  take the routed addresses x.y.0.128 to .239.
+
+```toml
+[[worker_pools]]
+name         = "general"          # lowercase letters, digits and dashes
+machine_type = "m8i.8xlarge"
+data_disk_gb = 500                # EBS data disk; or data_disk = "instance-store"
+min_nodes    = 1                  # 1 to 112; default 1
+max_nodes    = 10                 # default 10
+# boot_disk_gb = 200              # default 200
+# swap_gb = [64]                  # default: [worker] swap_gb, else [64]
+# ami = "ami-…"                   # your own worker image (below); default: apply builds one
+# os_image_generation = 1         # raise it to rebuild the worker image and replace the workers
+```
+
+The autoscaler's own settings go in the same table; the defaults suit most
+clusters:
+
+| Key | Default | |
+|---|---|---|
+| `headroom_ram_gib` | 32 | free memory, over all workers, the pool keeps |
+| `min_single_worker_headroom_gib` | 16 | free memory one worker must have; at most what one worker of the type has |
+| `headroom_margin_pct` | 10 | free memory is counted up to this many percent below the point where a worker takes no more machines |
+| `scale_down_hysteresis_gib` | 16 | free memory above `headroom_ram_gib` before a worker is retired |
+| `scale_down_stabilization_secs` | 600 | how long there must be too much before one is |
+| `scale_up_cooldown_secs` / `scale_down_cooldown_secs` | 120 / 300 | between two launches / two retirements |
+| `min_node_age_secs` | 600 | a worker younger than this isn't retired |
+| `enroll_timeout_secs` / `ready_timeout_secs` | 180 each | a new worker that takes longer to enroll, or to be ready after it enrolled, is terminated |
+| `prefetch_timeout_secs` | 180 | a ready worker takes machines once it has the default templates, or after this long without them |
+| `vanished_report_stale_secs` | 180 | a worker whose instance is gone and that hasn't reported this long is retired |
+| `impaired_timeout_secs` | 300 | so is one whose instance has failed its EC2 status checks this long |
+| `max_vanished_retire_per_tick` | 1 | at most this many such retirements at a time; losing half the pool or more, or more than one zone, stops them altogether (an outage, not a bad host) |
+| `retire_stopped_instances` | false | true: a pool instance stopped from the console is retired too |
+| `max_consecutive_launch_failures` | 3 | that many workers in a row from one spec never ready: no more launches of that spec until the next apply changes it, or `boxd-ctl autoscaler reset-circuit` |
+| `snapshot_guard_pct` | 85 | no launch while the control nodes' state snapshot is at this percentage of its limit or more |
+| `az_failure_cooldown_secs` | 600 | a subnet that had no capacity for the type is skipped this long |
+| `drain_settle_timeout_secs` | 3600 | how long a drain may take |
+| `drain_max_failures` | 3 | failed machine moves in a row that stop a drain |
+| `drain_backoff_secs` | 1800 | a worker whose scale-down drain stopped is kept, and not drained again for this long |
+
+#### More availability zones
+
+The pool launches into the cluster's private subnet. To spread it, and to
+still launch when one zone has no capacity of the type, add subnets in other
+zones of the region under `[aws]`. In a VPC the installer creates:
+
+```toml
+worker_subnets = [
+    { availability_zone = "us-east-1b", cidr = "10.70.16.0/20" },
+    { availability_zone = "us-east-1c", cidr = "10.70.32.0/20" },
+]
+```
+
+Each CIDR sits inside `vpc_cidr`, overlaps no other subnet and is a /26 or
+larger; they route out through the cluster's NAT gateway. In your own VPC,
+give subnets you made instead: `worker_subnet_ids = ["subnet-…", "subnet-…"]`
+(each with a route to 0.0.0.0/0, which `apply` checks). With an S3 Express
+storage bucket, workers in other zones reach it across zones (`validate`
+warns).
+
+#### What apply does
+
+The first `apply` with a pool builds the pool's worker image: it launches a
+builder instance from Canonical's Ubuntu 24.04 in the private subnet, installs
+this release's worker on it over SSM (the same roles as a static worker),
+makes an image of it, tagged `boxd:role = worker` and `boxd:cluster = <name>`,
+and terminates the builder. Terraform then makes a launch template for that
+image, the pool's instance role (it can read only this cluster's worker specs
+and payloads) and the control nodes' role (it can launch only from that
+template and image, and terminate only the instances it launched). `apply`
+writes the worker's configuration to SSM Parameter Store as SecureString
+parameters under `/boxd/<cluster>/worker/specs/<hash>/`, gives the pool's
+settings to the cluster, and turns the autoscaler on. The image is built
+again when the release, the host kernel or `os_image_generation` changes. To
+build it ahead of an apply:
+
+```sh
+./boxd-install aws build-ami
+```
+
+An image of your own (`ami = "ami-…"`) must carry the two tags above: the
+control nodes' role launches nothing else. Build it from this installer's
+`ansible/worker-image.yml`; `apply` warns when its `boxd:assets-version` tag
+isn't this release.
+
+#### Upgrades
+
+A new release reaches the pool's workers in place, before the rest of the
+cluster converges: `apply` pauses the autoscaler, puts one payload with the
+release's worker files in the state bucket, and has each running pool worker
+install it over SSM, one at a time. A worker whose `boxd-worker` isn't healthy
+within a minute gets its previous files back, and `apply` stops there with
+the autoscaler still paused; fix the cause and apply again. The autoscaler
+stays paused from before terraform until the end of the apply, so no worker
+starts on the old release meanwhile; workers launched after boot the image
+`apply` built for the new release. `apply` resumes the autoscaler unless you
+had paused it yourself.
+
+A change that a running worker can't take in place (the host kernel, the
+machine type, the disks, `swap_gb`, `os_image_generation`) applies to new
+workers only, and `apply` ends with the command that replaces the old ones,
+one at a time, machines moving off first:
+
+```sh
+boxd-ctl autoscaler roll general
+```
+
+#### Operating the pool
+
+On a control node:
+
+```sh
+boxd-ctl autoscaler status         # the pool's spec, its workers, pause and breaker state
+boxd-ctl autoscaler pause          # no launches, drains or retirements; resume undoes it
+boxd-ctl autoscaler disable        # off until enable (the next apply enables it again)
+boxd-ctl autoscaler cancel-drain   # keep the worker being drained
+boxd-ctl autoscaler reset-circuit  # launch again after max_consecutive_launch_failures
+```
+
+`journalctl -u boxd-autoscaler` on the leading control shows its decisions,
+and it serves its metrics on `127.0.0.1:9108`. A pool worker logs its first
+boot to `/var/log/boxd-bootstrap.log`.
+
+Removing a pool from a cluster that stays up isn't supported yet: `apply`
+refuses while the pool has instances. `./boxd-install destroy` removes it with
+the cluster: before terraform it pauses the autoscaler and terminates the
+pool's instances, and after them it deletes the worker specs in SSM, the
+payloads in the state bucket and the cluster's worker images. To stop the
+instances without destroying the cluster (they stay part of it, as workers
+that are gone, and the autoscaler stays paused):
+
+```sh
+./boxd-install aws terminate-pool-instances          # lists them
+./boxd-install aws terminate-pool-instances --yes    # pauses the autoscaler, terminates them
+```
+
 ### VM backups
 
 The installer provisions a bucket and S3 credentials for disaster-recovery

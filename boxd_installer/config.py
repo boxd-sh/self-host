@@ -16,7 +16,8 @@ SERVICE_TABLES = {
     "github", "google", "oidc", "resend", "analytics", "backups",
     "automations", "templates", "snapshot_archive", "storage_engine",
 }
-INSTALLER_TABLES = ({"cluster", "network", "nodes", "license", "telemetry", "images", "windows"}
+INSTALLER_TABLES = ({"cluster", "network", "nodes", "license", "telemetry", "images", "windows",
+                     "worker_pools"}
                     | set(clouds.CLOUDS) | set(clouds.TARGETS))
 ACME_CAS = ("gts", "zerossl", "local", "cert-manager")
 # [acme] keys of ca = "cert-manager" (rendered into control's [acme.cert_manager]).
@@ -479,6 +480,8 @@ def _validate(doc: dict) -> None:
     _validate_worker_and_services(doc, cloud, mod, errs)
     private_services.validate(doc, errs, target)
     windows.validate(doc, errs, target)
+    from . import worker_pools
+    worker_pools.validate(doc, errs, cloud, target)
     if not tmod:
         mod.validate(doc, errs)
     _validate_templates(doc, errs)

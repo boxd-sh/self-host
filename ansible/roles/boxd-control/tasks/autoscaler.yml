@@ -1,0 +1,93 @@
+# boxd-autoscaler ([[worker_pools]]): beside each control, acting only while
+# its control leads. It reads /etc/boxd/autoscaler.toml (render.py), talks to
+# control over its socket and to EC2 with the control's instance profile.
+# Without a pool (or before terraform has the pool's launch template) it is
+# stopped and disabled, and its files stay.
+- name: Check the release has boxd-autoscaler
+  stat:
+    path: "{{ boxd_release_dir }}/boxd-autoscaler"
+  delegate_to: localhost
+  become: false
+  register: boxd_autoscaler_bin
+  when: boxd_autoscaler | default(false) | bool
+
+- name: Fail without boxd-autoscaler in the release
+  fail:
+    msg: >-
+      [[worker_pools]] needs a boxd release with boxd-autoscaler; this one has
+      none. Use a newer release, or remove [[worker_pools]].
+  when: boxd_autoscaler | default(false) | bool and not boxd_autoscaler_bin.stat.exists
+
+- name: Install boxd-autoscaler
+  when: boxd_autoscaler | default(false) | bool
+  block:
+    - name: Copy boxd-autoscaler
+      boxd_copy:
+        src: "{{ boxd_release_dir }}/boxd-autoscaler"
+        dest: /usr/local/bin/boxd-autoscaler
+        mode: preserve
+      register: boxd_autoscaler_copied
+
+    - name: Set boxd-autoscaler permissions
+      file:
+        path: /usr/local/bin/boxd-autoscaler
+        mode: "0755"
+        owner: root
+        group: root
+
+    - name: Copy autoscaler.toml
+      copy:
+        src: "{{ boxd_config_local_dir }}/{{ inventory_hostname }}/autoscaler.toml"
+        dest: "{{ boxd_config_dir }}/autoscaler.toml"
+        owner: "{{ boxd_user }}"
+        group: "{{ boxd_group }}"
+        mode: "0600"
+      register: boxd_autoscaler_config
+
+    # SIGTERM lets it finish the pass in flight (one EC2 call at most), so
+    # a restart never leaves a launch half recorded.
+    - name: Install the boxd-autoscaler unit
+      copy:
+        content: |
+          [Unit]
+          Description=boxd autoscaler (worker pools)
+          After=network-online.target boxd-control.service
+          Wants=network-online.target boxd-control.service
+          [Service]
+          Environment=RUST_LOG=info NO_COLOR=1
+          ExecStart=/usr/local/bin/boxd-autoscaler --config {{ boxd_config_dir }}/autoscaler.toml
+          User={{ boxd_user }}
+          Group={{ boxd_group }}
+          Restart=always
+          RestartSec=5s
+          TimeoutStopSec=120
+          KillSignal=SIGTERM
+          Slice=boxd.slice
+          NoNewPrivileges=yes
+          ProtectHome=yes
+          PrivateTmp=yes
+          [Install]
+          WantedBy=multi-user.target
+        dest: /etc/systemd/system/boxd-autoscaler.service
+        mode: "0644"
+      register: boxd_autoscaler_unit
+
+    - name: Enable and start boxd-autoscaler
+      systemd:
+        name: boxd-autoscaler
+        enabled: true
+        state: "{{ 'restarted' if (boxd_autoscaler_copied is changed or boxd_autoscaler_config is changed or boxd_autoscaler_unit is changed) else 'started' }}"
+        daemon_reload: true
+
+- name: Look for a boxd-autoscaler unit (no pool)
+  stat:
+    path: /etc/systemd/system/boxd-autoscaler.service
+  register: boxd_autoscaler_left
+  when: not (boxd_autoscaler | default(false) | bool)
+
+- name: Stop and disable boxd-autoscaler (no pool)
+  systemd:
+    name: boxd-autoscaler
+    enabled: false
+    state: stopped
+  when: not (boxd_autoscaler | default(false) | bool) and boxd_autoscaler_left.stat.exists

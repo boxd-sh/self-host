@@ -439,6 +439,21 @@ def seed_templates(cfg, image: str, tag: str, assets_sha: str, timeout: int = 12
         log(f"deleting superseded template {tid} ({line.strip()[:80]})")
         ctl(cfg, f"template delete {tid}", check=False)
 
+def auto_templates(cfg, image: str, tag: str, sizes: list[dict]) -> None:
+    """[[worker_pools]]: the leader keeps the templates itself (`boxd-ctl
+    template auto`): one bucket template per size, of the default image, built
+    by whichever worker is there, made default once ready. seed_templates'
+    one-off builds would wait on a worker the pool may not have launched yet,
+    or may retire. The sizes first: each must be one of the cluster's."""
+    image = cfg.table("templates").get("image", image)
+    tag = cfg.table("templates").get("tag", tag)
+    set_machine_sizes(cfg, sizes)
+    ctl(cfg, f"image set --name '{image}' --tag '{tag}'")
+    log(f"default image -> {image}:{tag}")
+    spec = ",".join(f"{s['vcpu']}x{s['memory_gb']}" for s in sizes)
+    ctl(cfg, f"template auto set --storage bucket --sizes {spec}")
+    log(f"templates: kept by the cluster (bucket, {spec}); they build once a worker is up")
+
 def set_machine_sizes(cfg, sizes: list[dict]) -> None:
     """Make the API accept exactly the seeded sizes: a replicated cluster
     setting every role reads live, so no service restart. Runs only once

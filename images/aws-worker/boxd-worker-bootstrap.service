@@ -1,0 +1,13 @@
+[Unit]
+Description=boxd worker bootstrap (worker pools: spec, data disk, enrollment)
+After=network-online.target cloud-init.service
+Wants=network-online.target
+Before=boxd-guest-fw.service boxd-worker.service boxd-relay.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/boxd-worker-bootstrap
+TimeoutStartSec=1800
+[Install]
+WantedBy=multi-user.target
+RequiredBy=boxd-worker.service boxd-guest-fw.service

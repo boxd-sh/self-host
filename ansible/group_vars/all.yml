@@ -13,4 +13,9 @@ boxd_state_dir: /var/lib/boxd
 boxd_release_dir: "{{ boxd_assets_dir }}/bin"
 # The node's own copy of the assets bundle (boxd-common/tasks/fetch-assets.yml).
 boxd_node_assets_root: /var/cache/boxd/assets
+# worker-image.yml: building a [[worker_pools]] worker image, not converging a
+# node. The roles skip what belongs to one host or one cluster (its config,
+# NIC, hostname, firewall arguments, NAT) and start nothing; the image's boot
+# script does those (images/aws-worker/).
+boxd_image_build: false
 boxd_config_local_dir: "{{ playbook_dir }}/../out/deploy-config"

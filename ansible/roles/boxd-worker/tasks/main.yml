@@ -81,7 +81,7 @@
     owner: "{{ boxd_user }}"
     group: "{{ boxd_group }}"
     mode: "0600"
-  when: boxd_storage_engine | default(false) | bool
+  when: boxd_storage_engine | default(false) | bool and not (boxd_image_build | bool)
   notify: restart boxd service
 
 # Without [storage_engine] (apply allows that only before the storage catalog
@@ -90,7 +90,7 @@
   file:
     path: "{{ boxd_config_dir }}/bucket.toml"
     state: absent
-  when: not (boxd_storage_engine | default(false) | bool)
+  when: not (boxd_storage_engine | default(false) | bool) and not (boxd_image_build | bool)
   notify: restart boxd service
 
 - name: Install worker dependencies
@@ -313,6 +313,7 @@
 # the pool (the same .254-downwards rule, render.py). Single-cluster topology
 # only: no legacy gateways, no mixed bridge/routed workers.
 - name: Compute guest firewall arguments
+  when: not (boxd_image_build | bool)
   set_fact:
     boxd_guest_fw_args: >-
       {% if boxd_network_mode | default('bridge') == 'routed' %}
@@ -343,7 +344,7 @@
     system: true
     shell: /usr/sbin/nologin
     create_home: false
-  when: boxd_private_service_bounds | length > 0
+  when: boxd_private_service_bounds | length > 0 or boxd_image_build | bool
 
 - name: Install guest firewall script
   copy:
@@ -356,7 +357,7 @@
     content: |
       [Unit]
       Description=boxd guest firewall (nftables, per tap)
-      After=network-online.target boxd-vxlan.service
+      After=network-online.target boxd-vxlan.service{{ ' boxd-worker-bootstrap.service' if boxd_image_build | bool else '' }}
       Wants=network-online.target
       Before=boxd-worker.service
       [Service]
@@ -364,7 +365,13 @@
       RemainAfterExit=yes
       # No ExecStop: stopping must not unfilter guests. Remove by hand with
       # `boxd-guest-fw --remove`.
+      {% if boxd_image_build | bool %}
+      # A pool worker's arguments, written at its first boot from its spec.
+      EnvironmentFile=/etc/boxd/guest-fw.env
+      ExecStart=/usr/local/bin/boxd-guest-fw $BOXD_GUEST_FW_ARGS
+      {% else %}
       ExecStart=/usr/local/bin/boxd-guest-fw {{ boxd_guest_fw_args | regex_replace('\s+', ' ') | trim }}
+      {% endif %}
       [Install]
       WantedBy=multi-user.target
     dest: /etc/systemd/system/boxd-guest-fw.service
@@ -374,7 +381,7 @@
   systemd:
     name: boxd-guest-fw
     enabled: true
-    state: started
+    state: "{{ omit if boxd_image_build | bool else 'started' }}"
     daemon_reload: true
 
 # A changed script or unit (new --private-service bounds, a new peer subnet) reaches the kernel
@@ -399,6 +406,7 @@
     executable: /bin/bash
   register: boxd_guest_fw_reapply
   changed_when: "'reapplied' in boxd_guest_fw_reapply.stdout"
+  when: not (boxd_image_build | bool)
 
 # Fail closed: boxd-worker starts only when the firewall's tables are loaded,
 # so a firewall that failed at boot leaves the worker (and every VM) down
@@ -462,7 +470,7 @@
     src: "{{ boxd_release_dir }}/boxd-relay"
     dest: /usr/local/bin/boxd-relay
     mode: preserve
-  when: boxd_private_service_bounds | length > 0
+  when: boxd_private_service_bounds | length > 0 or boxd_image_build | bool
   notify: restart boxd-relay
 
 - name: Set boxd-relay permissions
@@ -471,7 +479,7 @@
     mode: "0755"
     owner: root
     group: root
-  when: boxd_private_service_bounds | length > 0
+  when: boxd_private_service_bounds | length > 0 or boxd_image_build | bool
 
 - name: Install the boxd-relay unit
   copy:
@@ -520,7 +528,7 @@
       WantedBy=multi-user.target
     dest: /etc/systemd/system/boxd-relay.service
     mode: "0644"
-  when: boxd_private_service_bounds | length > 0
+  when: boxd_private_service_bounds | length > 0 or boxd_image_build | bool
   notify: restart boxd-relay
 
 # The firewall is re-applied by a handler at the end of the play; the relay refuses to start
@@ -532,7 +540,7 @@
     systemctl daemon-reload && systemctl restart boxd-guest-fw && echo applied
   register: boxd_relay_chain
   changed_when: "'applied' in boxd_relay_chain.stdout"
-  when: boxd_private_service_bounds | length > 0
+  when: boxd_private_service_bounds | length > 0 and not (boxd_image_build | bool)
 
 - name: Enable + start boxd-relay
   systemd:
@@ -540,7 +548,7 @@
     enabled: true
     state: started
     daemon_reload: true
-  when: boxd_private_service_bounds | length > 0
+  when: boxd_private_service_bounds | length > 0 and not (boxd_image_build | bool)
 
 - name: Look for a boxd-relay unit left from private services
   stat:
@@ -583,6 +591,7 @@
 - name: Save iptables rules
   command: netfilter-persistent save
   changed_when: false
+  when: not (boxd_image_build | bool)
 
 - name: Ensure /dev/kvm exists
   stat:
@@ -779,5 +788,5 @@
   systemd:
     name: boxd-worker
     enabled: true
-    state: started
+    state: "{{ omit if boxd_image_build | bool else 'started' }}"
     daemon_reload: true
