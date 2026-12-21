@@ -665,7 +665,7 @@ def finish_pools(cfg, state, r, tf_out: dict, assets_root: str) -> list[str]:
     """Phase 5 for [[worker_pools]]: the spec new workers boot from (SSM),
     the pool's spec in the cluster (`autoscaler set-spec`), the switches, and
     the old specs pruned. Returns notes for the end of the apply."""
-    from . import aws_pool
+    from . import ami, aws_pool
     p = worker_pools.pool(cfg)
     if p is None:
         return []
@@ -688,6 +688,12 @@ def finish_pools(cfg, state, r, tf_out: dict, assets_root: str) -> list[str]:
         cluster.ctl(cfg, "autoscaler resume")
         state.save()
     aws_pool.prune_specs(cfg, {bhash}, aws_pool.hashes_in_use(cfg))
+    # Old worker images: housekeeping, so a failure only warns (the next apply tries again).
+    try:
+        in_use = {i.get("image", "") for i in aws_pool.instances(cfg)} - {""}
+        ami.prune(cfg, lt["image"], in_use)
+    except InstallError as e:
+        log(f"worker pools: old worker images not deleted this time ({e})")
     notes = []
     old_infra = rec.get("infra_spec_hash")
     if old_infra and old_infra != ihash and aws_pool.instances(cfg, p["name"], states="running"):

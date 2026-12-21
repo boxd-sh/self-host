@@ -996,6 +996,65 @@ class Destroy(unittest.TestCase):
         self.assertNotIn("worker_pools", State(d).data)
 
 
+class AmiPrune(unittest.TestCase):
+    """Superseded worker images go after an apply, with their snapshots;
+    the current one, those a pool instance runs from and pending ones stay."""
+    def img(self, iid, state="available", snaps=("snap-x",), built=True):
+        return {"ImageId": iid, "State": state,
+                "Tags": [{"Key": "boxd:cluster", "Value": "c"}, {"Key": "boxd:role", "Value": "worker"}]
+                + ([{"Key": "boxd:image-spec", "Value": "s"}] if built else []),
+                "BlockDeviceMappings": [{"Ebs": {"SnapshotId": f"{s}-{iid}"}} for s in snaps]
+                + [{"DeviceName": "/dev/sdb", "VirtualName": "ephemeral0"}]}
+
+    def test_only_the_unused_go_image_before_snapshot(self):
+        calls = []
+        images = [self.img("ami-cur"), self.img("ami-run"), self.img("ami-new", "pending"),
+                  self.img("ami-old1"), self.img("ami-own", built=False),
+                  self.img("ami-old2", snaps=("snap-a", "snap-b"))]
+        self.args = []
+        def aws(cfg, *args, **kw):
+            calls.append(args[:3])
+            self.args.append(args)
+            return mock.Mock(stdout=json.dumps({"Images": images}) if args[1] == "describe-images"
+                             else "{}")
+        with mock.patch.object(ami, "_aws", side_effect=aws), mock.patch.object(ami, "log"):
+            n = ami.prune(config.Config(pool_doc()), "ami-cur", {"ami-run"})
+        self.assertEqual(n, 2)
+        self.assertEqual(calls[1:], [
+            ("ec2", "deregister-image", "--image-id"),
+            ("ec2", "delete-snapshot", "--snapshot-id"),
+            ("ec2", "deregister-image", "--image-id"),
+            ("ec2", "delete-snapshot", "--snapshot-id"),
+            ("ec2", "delete-snapshot", "--snapshot-id")])
+        self.assertEqual([a[3] for a in self.args if a[1] == "deregister-image"],
+                         ["ami-old1", "ami-old2"])
+        self.assertEqual([a[3] for a in self.args if a[1] == "delete-snapshot"],
+                         ["snap-x-ami-old1", "snap-a-ami-old2", "snap-b-ami-old2"])
+
+    def test_destroy_deletes_only_the_images_it_built(self):
+        own, built = self.img("ami-own", built=False), self.img("ami-built")
+        args = []
+        def aws(cfg, *a, **kw):
+            args.append(a)
+            return mock.Mock(stdout=json.dumps({"Images": [own, built]})
+                             if a[1] == "describe-images" else "{}")
+        with mock.patch.object(ami, "_aws", side_effect=aws), mock.patch.object(ami, "log"):
+            ami.delete_all(config.Config(pool_doc()))
+        self.assertEqual([a[3] for a in args if a[1] == "deregister-image"], ["ami-built"])
+
+    def test_the_lookup_is_this_cluster_s_worker_images(self):
+        seen = []
+        def aws(cfg, *args, **kw):
+            seen.append(args)
+            return mock.Mock(stdout="{}")
+        with mock.patch.object(ami, "_aws", side_effect=aws):
+            self.assertEqual(ami.prune(config.Config(pool_doc()), "ami-cur", set()), 0)
+        cfg = config.Config(pool_doc())
+        self.assertIn(f"Name=tag:boxd:cluster,Values={cfg.name}", seen[0])
+        self.assertIn(f"Name=tag:boxd:role,Values={ami.ROLE_TAG}", seen[0])
+        self.assertIn("self", seen[0])
+
+
 # ---- finish ----------------------------------------------------------------------------
 
 @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
@@ -1012,6 +1071,7 @@ class Finish(RenderBase):
                 mock.patch("boxd_installer.aws_pool.prune_specs") as prune, \
                 mock.patch("boxd_installer.aws_pool.hashes_in_use", return_value={"old"}), \
                 mock.patch("boxd_installer.aws_pool.instances", return_value=list(running)), \
+                mock.patch.object(ami, "prune") as self.ami_prune, \
                 mock.patch.object(apply, "log"):
             notes = apply.finish_pools(r.cfg, self.state, r, TF_OUT | r.tf, assets)
         return notes, ctl, publish, prune
@@ -1031,6 +1091,26 @@ class Finish(RenderBase):
         rec = self.state.worker_pools()["general"]
         self.assertEqual(rec["bootstrap_hash"], bhash)
         self.assertEqual(rec["release"], config.Config(pool_doc()).assets_version)
+
+    def test_old_worker_images_go_last_keeping_the_template_s_and_those_in_use(self):
+        self.finish(running=[{"id": "i-1", "image": "ami-old"}, {"id": "i-2", "image": ""}])
+        self.ami_prune.assert_called_once()
+        cfg, keep, in_use = self.ami_prune.call_args.args
+        self.assertEqual((keep, in_use), (TF_OUT["worker_pools"]["general"]["image"], {"ami-old"}))
+
+    def test_a_failed_image_cleanup_does_not_fail_the_apply(self):
+        r = self.renderer()
+        with mock.patch.object(apply.cluster, "ctl"), \
+                mock.patch.object(apply.assets, "host_kernel_release", return_value="k"), \
+                mock.patch("boxd_installer.aws_pool.publish_spec"), \
+                mock.patch("boxd_installer.aws_pool.prune_specs"), \
+                mock.patch("boxd_installer.aws_pool.hashes_in_use", return_value=set()), \
+                mock.patch("boxd_installer.aws_pool.instances", return_value=[]), \
+                mock.patch.object(ami, "prune", side_effect=InstallError("AccessDenied")), \
+                mock.patch.object(apply, "log") as log:
+            apply.finish_pools(r.cfg, self.state, r, TF_OUT | r.tf, tempfile.mkdtemp(dir=self.d))
+        self.assertTrue(any("old worker images not deleted" in c.args[0] for c in log.call_args_list))
+        self.assertIn("bootstrap_hash", self.state.worker_pools()["general"])
 
     def test_resumes_only_its_own_pause(self):
         self.state.data[apply.AUTOSCALER_PAUSED] = True

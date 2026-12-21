@@ -1921,8 +1921,10 @@ template and image, and terminate only the instances it launched). `apply`
 writes the worker's configuration to SSM Parameter Store as SecureString
 parameters under `/boxd/<cluster>/worker/specs/<hash>/`, gives the pool's
 settings to the cluster, and turns the autoscaler on. The image is built
-again when the release, the host kernel or `os_image_generation` changes. To
-build it ahead of an apply:
+again when the release, the host kernel or `os_image_generation` changes. At
+the end of each apply, the worker images it built before and no pool instance
+runs from are deregistered, with their snapshots. An image of your own is
+never deleted, by `apply` or by `destroy`. To build it ahead of an apply:
 
 ```sh
 ./boxd-install aws build-ami
@@ -1977,7 +1979,7 @@ Removing a pool from a cluster that stays up isn't supported yet: `apply`
 refuses while the pool has instances. `./boxd-install destroy` removes it with
 the cluster: before terraform it pauses the autoscaler and terminates the
 pool's instances, and after them it deletes the worker specs in SSM, the
-payloads in the state bucket and the cluster's worker images. To stop the
+payloads in the state bucket and the worker images it built. To stop the
 instances without destroying the cluster (they stay part of it, as workers
 that are gone, and the autoscaler stays paused):
 

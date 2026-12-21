@@ -245,20 +245,57 @@ def _record(state, rec: dict, ami: str, want: dict) -> None:
     state.save()
 
 
-def delete_all(cfg) -> None:
-    """destroy: deregister the cluster's worker images and delete their
-    snapshots, and terminate a builder left behind."""
+def _images(cfg) -> list[dict]:
+    """The cluster's worker images, any state."""
     out = _json(_aws(cfg, "ec2", "describe-images", "--owners", "self", "--filters",
                      f"Name=tag:boxd:cluster,Values={cfg.name}",
                      f"Name=tag:boxd:role,Values={ROLE_TAG}", quiet=True))
-    for img in out.get("Images", []):
-        snaps = [b["Ebs"]["SnapshotId"] for b in img.get("BlockDeviceMappings", [])
-                 if b.get("Ebs", {}).get("SnapshotId")]
-        _aws(cfg, "ec2", "deregister-image", "--image-id", img["ImageId"], check=False,
-             quiet=True)
-        for snap in snaps:
-            _aws(cfg, "ec2", "delete-snapshot", "--snapshot-id", snap, check=False, quiet=True)
-        log(f"worker image {img['ImageId']} deregistered, {len(snaps)} snapshot(s) deleted")
+    return out.get("Images", [])
+
+
+def _delete_image(cfg, img: dict, why: str = "") -> None:
+    """Deregister an image, then delete its snapshots (an image's snapshot
+    can't go while it is registered). Instances launched from it keep running:
+    their volumes are their own."""
+    snaps = [b["Ebs"]["SnapshotId"] for b in img.get("BlockDeviceMappings", [])
+             if b.get("Ebs", {}).get("SnapshotId")]
+    _aws(cfg, "ec2", "deregister-image", "--image-id", img["ImageId"], check=False, quiet=True)
+    for snap in snaps:
+        _aws(cfg, "ec2", "delete-snapshot", "--snapshot-id", snap, check=False, quiet=True)
+    log(f"worker image {img['ImageId']} deregistered{why}, {len(snaps)} snapshot(s) deleted")
+
+
+def _built(img: dict) -> bool:
+    """Built by this installer (build tags it boxd:image-spec); an image of the
+    operator's own (`ami = ...`) carries only boxd:cluster and boxd:role."""
+    return any(t.get("Key") == "boxd:image-spec" for t in img.get("Tags", []))
+
+
+def prune(cfg, keep: str, in_use: set[str]) -> int:
+    """After an apply: the worker images no worker needs, gone with their
+    snapshots (each image change leaves one behind, and its snapshot is
+    billed). Only images this installer built (they carry boxd:image-spec;
+    an image of the operator's own doesn't). Kept: `keep` (the launch
+    template's), any image a pool instance that isn't terminated was launched
+    from (a roll in progress, a stopped worker), and any not yet available.
+    How many went."""
+    n = 0
+    for img in _images(cfg):
+        if (not _built(img) or img["ImageId"] == keep or img["ImageId"] in in_use
+                or img.get("State") == "pending"):
+            continue
+        _delete_image(cfg, img, " (no worker uses it)")
+        n += 1
+    return n
+
+
+def delete_all(cfg) -> None:
+    """destroy: deregister the worker images this installer built for the
+    cluster and delete their snapshots (an image of the operator's own stays),
+    and terminate a builder left behind."""
+    for img in _images(cfg):
+        if _built(img):
+            _delete_image(cfg, img)
     out = _json(_aws(cfg, "ec2", "describe-instances", "--filters",
                      f"Name=tag:boxd:cluster,Values={cfg.name}",
                      "Name=tag:boxd:role,Values=worker-image-build",

@@ -158,6 +158,7 @@ def instances(cfg, pool: str | None = None,
             found.append({"id": i["InstanceId"], "state": i["State"]["Name"],
                           "ip": i.get("PrivateIpAddress", ""), "pool": tags.get("boxd:pool", ""),
                           "launch_id": tags.get("boxd:launch-id", ""),
+                          "image": i.get("ImageId", ""),
                           "launched": i.get("LaunchTime", "")})
     return sorted(found, key=lambda x: x["launched"])
 
