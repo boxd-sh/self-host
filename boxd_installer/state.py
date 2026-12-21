@@ -45,6 +45,88 @@ def generate_egress_ca() -> tuple[str, str]:
         shutil.rmtree(d, ignore_errors=True)
 RAFT_PORT = {"control": 7000, "worker": 7000, "proxy": 7001, "dns": 7002}
 
+# [[worker_pools]]: the enrollment PKI in keys/. A CA the pool's workers trust
+# (ENROLL_CA_DAYS) and one certificate for the controls' enrollment listener,
+# named ENROLL_NAME (boxd-worker enroll checks that name, not an address).
+ENROLL_CA_CERT = "enroll-ca.pem"
+ENROLL_CA_KEY = "enroll-ca.key"
+ENROLL_CERT = "enroll.pem"
+ENROLL_KEY = "enroll.key"
+ENROLL_NAME = "enroll.boxd"
+ENROLL_CA_DAYS = 3650
+ENROLL_CERT_DAYS = 365
+# apply makes a new listener certificate when the old one has fewer days left
+# than this, and a new CA (and certificate) when the CA has fewer than
+# ENROLL_CA_RENEW_DAYS. Only new instances read the CA, at their first boot.
+ENROLL_CERT_RENEW_DAYS = 30
+ENROLL_CA_RENEW_DAYS = 365
+WORKER_JOIN_TOKEN = "worker_join_token"
+
+def _openssl(*args: str, input: str | None = None) -> str:
+    import shutil
+    import subprocess
+    if not shutil.which("openssl"):
+        raise InstallError("openssl not found on PATH (needed for the enrollment certificates)")
+    try:
+        return subprocess.run(["openssl", *args], check=True, capture_output=True, text=True,
+                              input=input).stdout
+    except subprocess.CalledProcessError as e:
+        raise InstallError(f"openssl {args[0]} failed: {e.stderr.strip()[-500:]}") from None
+
+def cert_days_left(pem: str, now: float | None = None) -> float:
+    """Days until a PEM certificate expires (negative once it has)."""
+    import datetime
+    import time
+    end = _openssl("x509", "-noout", "-enddate", input=pem).strip().partition("=")[2]
+    when = datetime.datetime.strptime(end, "%b %d %H:%M:%S %Y %Z").replace(
+        tzinfo=datetime.timezone.utc).timestamp()
+    return (when - (time.time() if now is None else now)) / 86400
+
+def generate_enroll_ca() -> tuple[str, str]:
+    """The enrollment CA: P-256, CA:TRUE, ENROLL_CA_DAYS."""
+    import shutil
+    import tempfile
+    d = tempfile.mkdtemp(prefix="boxd-enroll-ca-")
+    try:
+        key, cert = os.path.join(d, "ca.key"), os.path.join(d, "ca.pem")
+        _openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                 "-nodes", "-keyout", key, "-out", cert, "-days", str(ENROLL_CA_DAYS),
+                 "-subj", "/CN=boxd worker enrollment CA",
+                 "-addext", "basicConstraints=critical,CA:TRUE",
+                 "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+        with open(cert) as c, open(key) as k:
+            return c.read(), k.read()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+def generate_enroll_cert(ca_cert: str, ca_key: str) -> tuple[str, str]:
+    """The controls' enrollment listener certificate: DNS name ENROLL_NAME
+    (the only name boxd-control accepts for it), signed by the enrollment CA,
+    ENROLL_CERT_DAYS. The key as PKCS#8."""
+    import shutil
+    import tempfile
+    d = tempfile.mkdtemp(prefix="boxd-enroll-cert-")
+    try:
+        p = {n: os.path.join(d, n) for n in ("ca.pem", "ca.key", "leaf.key", "leaf.csr",
+                                             "leaf.pem", "ext.cnf")}
+        for name, value in (("ca.pem", ca_cert), ("ca.key", ca_key)):
+            fd = os.open(p[name], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(value)
+        with open(p["ext.cnf"], "w") as fh:
+            fh.write(f"subjectAltName=DNS:{ENROLL_NAME}\nbasicConstraints=critical,CA:FALSE\n"
+                     "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n")
+        _openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                 "-keyout", p["leaf.key"], "-out", p["leaf.csr"], "-subj", f"/CN={ENROLL_NAME}")
+        _openssl("x509", "-req", "-in", p["leaf.csr"], "-CA", p["ca.pem"], "-CAkey", p["ca.key"],
+                 "-CAcreateserial", "-out", p["leaf.pem"], "-days", str(ENROLL_CERT_DAYS),
+                 "-extfile", p["ext.cnf"])
+        key = _openssl("pkcs8", "-topk8", "-nocrypt", "-in", p["leaf.key"])
+        with open(p["leaf.pem"]) as fh:
+            return fh.read(), key
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
 class State:
     def __init__(self, state_dir: str):
         self.dir = state_dir
@@ -267,6 +349,64 @@ class State:
                          0o600)
             with os.fdopen(fd, "w") as fh:
                 fh.write(value if value.endswith("\n") else value + "\n")
+
+    def worker_join_token(self, create: bool = True) -> str | None:
+        """The token a pool's new workers enroll with ([control.enrollment]
+        join_token). Made at the first apply with [[worker_pools]]; None
+        before that when `create` is false."""
+        path = os.path.join(self.keys_dir, WORKER_JOIN_TOKEN)
+        if not create and not os.path.exists(path):
+            return None
+        return self._secret_file(WORKER_JOIN_TOKEN, lambda: pysecrets.token_urlsafe(32))
+
+    def _write_key_file(self, name: str, value: str) -> None:
+        path = os.path.join(self.keys_dir, name)
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(value if value.endswith("\n") else value + "\n")
+        os.replace(tmp, path)
+
+    def _read_key_file(self, name: str) -> str | None:
+        path = os.path.join(self.keys_dir, name)
+        if not os.path.exists(path):
+            return None
+        with open(path) as fh:
+            return fh.read()
+
+    def enroll_pki(self) -> tuple[str, str, str] | None:
+        """(CA cert, listener cert, listener key) PEMs, or None before
+        ensure_enroll_pki made them."""
+        vals = [self._read_key_file(n) for n in (ENROLL_CA_CERT, ENROLL_CERT, ENROLL_KEY)]
+        return None if None in vals else (vals[0], vals[1], vals[2])
+
+    def ensure_enroll_pki(self, now: float | None = None) -> list[str]:
+        """Make the enrollment CA and listener certificate, or renew them
+        (ENROLL_CERT_RENEW_DAYS, ENROLL_CA_RENEW_DAYS). Returns what changed,
+        for the log."""
+        from .util import log
+        changed = []
+        ca, ca_key = self._read_key_file(ENROLL_CA_CERT), self._read_key_file(ENROLL_CA_KEY)
+        if ca is None or ca_key is None or cert_days_left(ca, now) < ENROLL_CA_RENEW_DAYS:
+            ca, ca_key = generate_enroll_ca()
+            self._write_key_file(ENROLL_CA_KEY, ca_key)
+            self._write_key_file(ENROLL_CA_CERT, ca)
+            changed.append("enrollment CA")
+        cert = self._read_key_file(ENROLL_CERT)
+        if (changed or cert is None or self._read_key_file(ENROLL_KEY) is None
+                or cert_days_left(cert, now) < ENROLL_CERT_RENEW_DAYS):
+            cert, key = generate_enroll_cert(ca, ca_key)
+            self._write_key_file(ENROLL_KEY, key)
+            self._write_key_file(ENROLL_CERT, cert)
+            changed.append(f"enrollment certificate ({ENROLL_NAME}, {ENROLL_CERT_DAYS} days)")
+        for what in changed:
+            log(f"worker pools: made a new {what}")
+        return changed
+
+    def worker_pools(self) -> dict:
+        """What apply recorded per pool: the image it put in the launch
+        template, the spec it published."""
+        return self.data.setdefault("worker_pools", {})
 
     def storage_prefix(self) -> str:
         """The storage engine's prefix in its bucket, engine/<nonce>: made once,

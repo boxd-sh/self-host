@@ -83,9 +83,23 @@ class Renderer:
         holds .254). x.y.0.1 is every worker's gateway."""
         proxies = self.cfg.nodes_with("proxy")
         lowest_proxy = 254 - len(proxies) + 1
+        from . import worker_pools
+        if worker_pools.declared(self.cfg.doc) and \
+                lowest_proxy <= worker_pools.DYNAMIC_HOST_IP_END:
+            raise InstallError(
+                f"{len(proxies)} proxies take x.y.0.{lowest_proxy}-254 of the routed pool, into "
+                f"x.y.0.{worker_pools.DYNAMIC_HOST_IP_START}-{worker_pools.DYNAMIC_HOST_IP_END}, "
+                f"which [[worker_pools]] workers get: at most "
+                f"{254 - worker_pools.DYNAMIC_HOST_IP_END} proxies in a cluster with a pool")
         if role == "proxy":
             return self._pool_ip(254 - [p.name for p in proxies].index(node.name))
         last = 10 + self.alloc.node_id(node.name, "worker")
+        if worker_pools.declared(self.cfg.doc) and last >= worker_pools.DYNAMIC_HOST_IP_START:
+            raise InstallError(
+                f"{node.name}: its routed address would be {self._pool_ip(last)} (10 + node id "
+                f"{last - 10}), in x.y.0.{worker_pools.DYNAMIC_HOST_IP_START}-"
+                f"{worker_pools.DYNAMIC_HOST_IP_END}, which [[worker_pools]] workers get: too "
+                "many static nodes for a cluster with a pool")
         if last >= lowest_proxy:
             raise InstallError(
                 f"{node.name}: its routed address would be {self._pool_ip(last)} (10 + node id "
@@ -348,6 +362,8 @@ class Renderer:
         if org_name := self._cluster_org_name():
             doc["cluster_org_name"] = org_name
         doc["control"] = dict(self.cfg.table("control"))
+        if enrollment := self.enrollment_table():
+            doc["control"]["enrollment"] = enrollment
         if self.cfg.table("names"):
             doc["names"] = self._names_table()
         doc["acme"] = self._acme_table()
@@ -363,6 +379,35 @@ class Renderer:
                 if k in auto:
                     doc["automations"][k] = auto[k]
         return doc
+
+    def enrollment_table(self) -> dict | None:
+        """[control.enrollment]: where a [[worker_pools]] worker enrolls
+        (boxd-worker enroll). Kept while the state has a join token, even
+        after the pool is removed, so that a worker still booting gets its
+        answer; None before the first apply with a pool."""
+        import os
+        from . import state as state_mod
+        from . import worker_pools
+        if not worker_pools.declared(self.cfg.doc) and not os.path.exists(
+                os.path.join(self.state.keys_dir, state_mod.WORKER_JOIN_TOKEN)):
+            return None
+        token = self.state.worker_join_token()
+        return {"listen_port": worker_pools.ENROLL_PORT, "join_token": token,
+                "tls_cert_path": "/etc/boxd/tls/enroll.pem",
+                "tls_key_path": "/etc/boxd/tls/enroll.key",
+                "routed_pool": self.cfg.pool,
+                "dynamic_host_ip_start": worker_pools.DYNAMIC_HOST_IP_START,
+                "dynamic_host_ip_end": worker_pools.DYNAMIC_HOST_IP_END}
+
+    def autoscaler_toml(self) -> str | None:
+        """/etc/boxd/autoscaler.toml (each control), or None without a pool
+        or before terraform has its launch template."""
+        from . import worker_pools
+        p = worker_pools.pool(self.cfg)
+        if p is None:
+            return None
+        doc = worker_pools.autoscaler_doc(self.cfg, p, self.tf)
+        return None if doc is None else toml_emit.dumps(doc, header=HEADER)
 
     def _acme_table(self) -> dict:
         ca = self.cfg.acme_ca
@@ -511,6 +556,30 @@ class Renderer:
             doc["network"]["bridge_subnet"] = self.alloc.bridge_subnet(node.name)
             if (mtu := self._guest_mtu()) is not None:
                 doc["network"]["guest_mtu"] = mtu
+        return self._worker_rest(doc, node.raw)
+
+    def dynamic_worker_doc(self) -> dict:
+        """The worker.toml a [[worker_pools]] worker starts from: a static
+        worker's without what `boxd-worker enroll` fills in (node_id,
+        [cluster], the routed addresses, the egress CA), with the NIC's
+        placeholder the boot script replaces and the bucket templates fetched,
+        never built (a pool's worker may be gone before a build ends)."""
+        doc = {"zone": self.cfg.zone, "self_hosted": True, "secrets_kek": self.kek,
+               "vrack": {"interface": IFACE_PLACEHOLDER, "subnet": self.cfg.node_cidr},
+               "storage": {"raft_dir": "/var/lib/boxd/worker/raft",
+                           "state_db": "/var/lib/boxd/worker/state.db"},
+               "network": {"vni_range_start": self.cfg.network["vni_range_start"],
+                           "vni_range_end": self.cfg.network["vni_range_end"]}}
+        if (mtu := self._guest_mtu()) is not None:
+            doc["network"]["guest_mtu"] = mtu
+        doc = self._worker_rest(doc, {})
+        doc["worker"]["templates"] = "fetch"
+        return doc
+
+    def dynamic_worker_toml(self) -> str:
+        return toml_emit.dumps(self.dynamic_worker_doc(), header=HEADER)
+
+    def _worker_rest(self, doc: dict, raw: dict) -> dict:
         doc["paths"] = {"run_dir": "/run/boxd", "data_dir": "/mnt/boxd-data", "log_dir": "/var/log/boxd"}
         worker = dict(self.cfg.table("worker"))
         # The installer's own: the worker role sets these up on the host.
@@ -520,8 +589,8 @@ class Renderer:
         # BOXD_DNS_UPSTREAM).
         worker.pop("dns_upstream", None)
         for k in ("warm_slots", "nested_virt", "tc_filters"):
-            if k in node.raw:
-                worker[k] = node.raw[k]
+            if k in raw:
+                worker[k] = raw[k]
         if config.storage_engine_on(self.cfg.doc):
             # One build of each bucket template, shared by every worker,
             # unless [worker] templates says otherwise.
@@ -592,6 +661,9 @@ class Renderer:
             # Workers only (a node that is also control gets it as a worker).
             if store and node.has("worker"):
                 out[f"deploy-config/{node.name}/bucket.toml"] = toml_emit.dumps(store, header=HEADER)
+        if autoscaler := self.autoscaler_toml():
+            for node in self.cfg.nodes_with("control"):
+                out[f"deploy-config/{node.name}/autoscaler.toml"] = autoscaler
         return out
 
     def inventory(self) -> str:
@@ -668,6 +740,10 @@ class Renderer:
         lines.append("boxd_windows_files: ["
                      + ", ".join(f'{{ src: "{f["src"]}", dest: "{f["dest"]}" }}'
                                  for f in windows.worker_files(cfg, self.assets_root)) + "]")
+        # [[worker_pools]]: the controls run boxd-autoscaler (once terraform has the pool's
+        # launch template) and the enrollment listener (its certificate from the keys).
+        lines.append(f"boxd_autoscaler: {'true' if self.autoscaler_toml() else 'false'}")
+        lines.append(f"boxd_enrollment: {'true' if self.enrollment_table() else 'false'}")
         if self._routed():
             # No VXLAN mesh: boxd_workers (the bridge workers) is empty.
             lines += ["", "boxd_network_mode: routed", f"boxd_routed_pool: {cfg.pool}",

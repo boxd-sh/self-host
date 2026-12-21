@@ -6,7 +6,8 @@ sub-tables, then arrays-of-tables LAST. Otherwise TOML binds later keys into
 the last array element.
 """
 
-AOT_KEYS = {"static_records", "internal_services", "buckets", "sizes", "private_services"}
+AOT_KEYS = {"static_records", "internal_services", "buckets", "sizes", "private_services",
+            "pools"}
 _ESCAPES = {"\\": "\\\\", '"': '\\"', "\b": "\\b", "\t": "\\t", "\n": "\\n",
             "\f": "\\f", "\r": "\\r"}
 
@@ -61,11 +62,18 @@ def _emit_table(path: str, table: dict, out: list[str]) -> None:
     for k, v in subtables:
         _emit_table(f"{path}.{k}" if path else k, v, out)
     for k, entries in aots:
+        full = f"{path}.{k}" if path else k
         for entry in entries:
-            out.append(f"[[{path}.{k}]]" if path else f"[[{k}]]")
+            # An entry's own tables ([pools.aws]) follow its keys: TOML binds
+            # them to the entry just opened.
+            out.append(f"[[{full}]]")
             for ek, ev in entry.items():
-                out.append(_array(ek, ev) if isinstance(ev, list) else f"{ek} = {_scalar(ev)}")
+                if not isinstance(ev, dict):
+                    out.append(_array(ek, ev) if isinstance(ev, list) else f"{ek} = {_scalar(ev)}")
             out.append("")
+            for ek, ev in entry.items():
+                if isinstance(ev, dict):
+                    _emit_table(f"{full}.{ek}", ev, out)
 
 def dumps(doc: dict, header: str = "") -> str:
     out: list[str] = []

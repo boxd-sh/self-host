@@ -267,12 +267,14 @@ resource "aws_ebs_volume" "data" {
 resource "aws_instance" "node" {
   for_each = local.nodes_by_name
 
-  ami                  = var.ami
-  instance_type        = local.instance_types[each.key]
-  subnet_id            = each.value.public_ip ? local.public_subnet_id : local.private_subnet_id
-  private_ip           = each.value.internal_ip
-  key_name             = aws_key_pair.deploy.key_name
-  iam_instance_profile = aws_iam_instance_profile.node.name
+  ami           = var.ami
+  instance_type = local.instance_types[each.key]
+  subnet_id     = each.value.public_ip ? local.public_subnet_id : local.private_subnet_id
+  private_ip    = each.value.internal_ip
+  key_name      = aws_key_pair.deploy.key_name
+  # With a worker pool the controls get a profile of their own: the
+  # autoscaler beside each launches and terminates the pool's workers.
+  iam_instance_profile = local.pools_on && contains(each.value.roles, "control") ? aws_iam_instance_profile.control[0].name : aws_iam_instance_profile.node.name
   source_dest_check    = false
   vpc_security_group_ids = concat(
     [aws_security_group.internal.id],

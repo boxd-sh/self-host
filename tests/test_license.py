@@ -490,6 +490,7 @@ class ApplyOrder(LicenseCluster):
              contextlib.redirect_stdout(io.StringIO()):
             apply.assets.computer_image.return_value = ("computer", "v1")
             apply.State.return_value.load_providers.return_value = {}
+            apply.State.return_value.data = {}
             apply.State.return_value.removed_members.return_value = {}
             apply._apply(cfg, args)
         return calls

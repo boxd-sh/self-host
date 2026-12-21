@@ -57,7 +57,25 @@ def build_tfvars(cfg, state, existing: dict[str, str] | None = None,
     tfvars["machine_sizes"] = cfg.machine_sizes()
     # The proxies' RDP band (61000-65000), for Windows machines.
     tfvars["windows_rdp"] = windows.on(cfg.doc)
+    if cfg.cloud_name == "aws":
+        tfvars["worker_pools"] = pool_tfvars(cfg, state)
     return tfvars
+
+def pool_tfvars(cfg, state) -> list[dict]:
+    """[[worker_pools]] for terraform/aws/autoscaling.tf: each pool's launch
+    template. Its image is the one apply recorded for it (worker_pools.py,
+    ami.py), or cluster.toml's ami; "" before there is one, and then the pool
+    has no launch template yet."""
+    from . import worker_pools
+    out = []
+    for raw in worker_pools.declared(cfg.doc):
+        p = worker_pools.settings(raw, cfg.doc)
+        ami = p.get("ami") or state.worker_pools().get(p["name"], {}).get("ami", "")
+        out.append({"name": p["name"], "machine_type": p["machine_type"], "ami": ami,
+                    "instance_store": p["data_disk"] == worker_pools.INSTANCE_STORE,
+                    "data_disk_gb": raw.get("data_disk_gb"),
+                    "boot_disk_gb": p["boot_disk_gb"]})
+    return out
 
 def write_tfvars(cfg, state, out_dir: str, existing: dict[str, str] | None = None,
                  for_destroy: bool = False) -> str:

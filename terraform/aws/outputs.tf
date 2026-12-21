@@ -45,3 +45,30 @@ output "nodes" {
     }
   }
 }
+
+# [[worker_pools]]: the subnets the autoscaler launches into (the private one
+# first) and each pool's launch template, for autoscaler.toml and the spec's
+# launch_template_version.
+output "worker_subnet_ids" {
+  value = local.worker_subnet_ids
+}
+
+output "worker_pools" {
+  value = {
+    for name, lt in aws_launch_template.worker_pool : name => {
+      launch_template_id      = lt.id
+      launch_template_version = lt.latest_version
+      image                   = lt.image_id
+    }
+  }
+}
+
+# What a worker image build launches with (ami.py).
+output "worker_image_build" {
+  value = local.pools_on ? {
+    subnet_id         = local.private_subnet_id
+    security_group_id = aws_security_group.internal.id
+    instance_profile  = aws_iam_instance_profile.worker_pool[0].name
+    key_name          = aws_key_pair.deploy.key_name
+  } : null
+}

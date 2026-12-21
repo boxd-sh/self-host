@@ -154,3 +154,48 @@ variable "machine_sizes" {
   }))
   default = []
 }
+
+# [[worker_pools]] (autoscaling.tf): each pool's launch template. ami "" while
+# apply has not built the cluster's worker image yet: no template then.
+variable "worker_pools" {
+  type = list(object({
+    name           = string
+    machine_type   = string
+    ami            = string
+    instance_store = bool
+    data_disk_gb   = optional(number)
+    boot_disk_gb   = number
+  }))
+  default = []
+  validation {
+    condition     = length(var.worker_pools) <= 1
+    error_message = "At most one worker pool."
+  }
+  validation {
+    condition     = alltrue([for p in var.worker_pools : p.instance_store || p.data_disk_gb != null])
+    error_message = "A worker pool needs data_disk_gb or an instance store."
+  }
+}
+
+# [aws] worker_subnets: more private subnets for a pool's workers, one per
+# availability zone, in the VPC apply makes (routed through its NAT gateway).
+variable "worker_subnets" {
+  type = list(object({
+    availability_zone = string
+    cidr              = string
+  }))
+  default = []
+}
+
+# [aws] worker_subnet_ids: the same in an existing VPC.
+variable "worker_subnet_ids" {
+  type    = list(string)
+  default = []
+}
+
+# [aws] state_bucket: a pool's workers read the release they install from
+# <state_bucket>/<cluster_name>/releases/.
+variable "state_bucket" {
+  type    = string
+  default = null
+}

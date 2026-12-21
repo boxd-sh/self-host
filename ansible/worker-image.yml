@@ -1,0 +1,90 @@
+# The worker image of a [[worker_pools]] pool (boxd_installer/ami.py): the
+# release's worker installed as roles/boxd-worker installs it, with nothing of
+# one host or one cluster. ami.py runs this on a builder instance of the
+# pool's type, then makes the image from it.
+#
+# What a worker needs that the roles would take from the cluster comes at its
+# first boot instead, from its spec in SSM Parameter Store
+# (images/aws-worker/boxd-worker-bootstrap). The release's data-disk files go
+# to a seed directory, copied onto the data disk at every boot.
+- hosts: worker_image
+  become: true
+  vars:
+    boxd_image_build: true
+    boxd_binary: boxd-worker
+    boxd_service: boxd-worker
+    boxd_role_name: worker
+    boxd_config_mode: "0600"
+    boxd_data_dir: /usr/share/boxd/seed
+    boxd_node_interface: "@boxd_node_interface@"
+    vrack_interface: "@boxd_node_interface@"
+    boxd_network_mode: routed
+    boxd_storage_engine: true
+    boxd_worker_ksm: false
+    boxd_worker_swapfiles: []
+    boxd_private_service_bounds: []
+    boxd_windows_files: []
+    boxd_image_files: "{{ playbook_dir }}/../images/aws-worker"
+  roles:
+    - boxd-common
+    - docker
+    - boxd-worker
+  post_tasks:
+    - name: Install the worker pool's boot scripts
+      copy:
+        src: "{{ boxd_image_files }}/{{ item }}"
+        dest: "/usr/local/sbin/{{ item }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - boxd-worker-bootstrap
+        - boxd-worker-seed
+        - boxd-aws
+
+    - name: Install the boot unit
+      copy:
+        src: "{{ boxd_image_files }}/boxd-worker-bootstrap.service"
+        dest: /etc/systemd/system/boxd-worker-bootstrap.service
+        mode: "0644"
+
+    - name: Enable the boot unit
+      systemd:
+        name: boxd-worker-bootstrap
+        enabled: true
+        daemon_reload: true
+
+    # The boot script names the host <cluster>-dyn-<instance id>; cloud-init
+    # would set it back at the next boot.
+    - name: Keep the hostname the boot script sets
+      copy:
+        dest: /etc/cloud/cloud.cfg.d/99-boxd-hostname.cfg
+        content: |
+          preserve_hostname: true
+        mode: "0644"
+
+    - name: Record what the image holds
+      copy:
+        dest: /etc/boxd/image.json
+        content: "{{ boxd_image_record | to_nice_json }}\n"
+        mode: "0644"
+
+    # Nothing of the builder may reach an instance: its keys, logs,
+    # identity, the assets download and the deploy key.
+    - name: Clean the builder's state out of the image
+      shell: |
+        set -eu
+        systemctl stop docker.socket docker.service || true
+        rm -rf /var/cache/boxd/assets /var/lib/boxd/worker/raft/* /var/lib/boxd/worker/state.db*
+        rm -f /etc/boxd/worker.toml /etc/boxd/bucket.toml /etc/boxd/tls/github-app.pem
+        rm -f /etc/iptables/rules.v4 /etc/iptables/rules.v6
+        rm -rf /var/lib/boxd-bootstrap /etc/boxd/spec
+        rm -f /tmp/linux-image-*.deb
+        truncate -s 0 /etc/machine-id
+        rm -f /var/lib/dbus/machine-id
+        rm -f /etc/ssh/ssh_host_*
+        cloud-init clean --logs --seed
+        journalctl --rotate && journalctl --vacuum-time=1s || true
+        rm -f /home/*/.ssh/authorized_keys /root/.ssh/authorized_keys
+        sync
+      changed_when: true

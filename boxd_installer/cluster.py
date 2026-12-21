@@ -247,9 +247,30 @@ def ctl_on(cfg, node, command: str, check: bool = True, quiet: bool = False,
     return _ssh(cfg, node, f"sudo boxd-ctl {command}", capture=True, check=check, quiet=quiet, **kw)
 
 def ctl(cfg, command: str, check: bool = True, quiet: bool = False, input: str | None = None):
-    """Run boxd-ctl on ONE control node (parallel connections trip its rate limit)."""
+    """Run boxd-ctl on ONE control node (parallel connections trip its rate limit).
+    The autoscaler's verbs answer only on the raft leader, so they go there."""
+    if command.split(None, 1)[:1] == ["autoscaler"]:
+        return ctl_leader(cfg, command, check=check, quiet=quiet, input=input)
     return ctl_on(cfg, cfg.nodes_with("control")[0], command, check=check, quiet=quiet,
                   input=input)
+
+NOT_THE_LEADER = "not the leader"
+
+def ctl_leader(cfg, command: str, check: bool = True, quiet: bool = False,
+               input: str | None = None):
+    """`boxd-ctl <command>` on the raft leader. Leadership can move between
+    finding the leader and the call (a control restart), so a "not the leader"
+    answer looks again, a few times."""
+    for _ in range(3):
+        res = ctl_on(cfg, leader_node(cfg), command, check=False, quiet=quiet, input=input)
+        if res.returncode == 0 or NOT_THE_LEADER not in (res.stderr or "") + (res.stdout or ""):
+            break
+        time.sleep(5)
+    if check and res.returncode != 0:
+        detail = ((res.stderr or "") + (res.stdout or "")).strip()[-2000:]
+        raise InstallError(f"`boxd-ctl {command}` on the raft leader failed ({res.returncode}):"
+                           f"\n{detail}")
+    return res
 
 def acme_eab_spent(cfg) -> bool:
     """True when the running boxd-control can't register its ACME account
@@ -438,6 +459,21 @@ def seed_templates(cfg, image: str, tag: str, assets_sha: str, timeout: int = 12
         tid = cols[0]
         log(f"deleting superseded template {tid} ({line.strip()[:80]})")
         ctl(cfg, f"template delete {tid}", check=False)
+
+def auto_templates(cfg, image: str, tag: str, sizes: list[dict]) -> None:
+    """[[worker_pools]]: the leader keeps the templates itself (`boxd-ctl
+    template auto`): one bucket template per size, of the default image, built
+    by whichever worker is there, made default once ready. seed_templates'
+    one-off builds would wait on a worker the pool may not have launched yet,
+    or may retire. The sizes first: each must be one of the cluster's."""
+    image = cfg.table("templates").get("image", image)
+    tag = cfg.table("templates").get("tag", tag)
+    set_machine_sizes(cfg, sizes)
+    ctl(cfg, f"image set --name '{image}' --tag '{tag}'")
+    log(f"default image -> {image}:{tag}")
+    spec = ",".join(f"{s['vcpu']}x{s['memory_gb']}" for s in sizes)
+    ctl(cfg, f"template auto set --storage bucket --sizes {spec}")
+    log(f"templates: kept by the cluster (bucket, {spec}); they build once a worker is up")
 
 def set_machine_sizes(cfg, sizes: list[dict]) -> None:
     """Make the API accept exactly the seeded sizes: a replicated cluster

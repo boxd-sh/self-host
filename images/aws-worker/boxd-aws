@@ -1,0 +1,183 @@
+#!/usr/bin/python3 -I
+"""boxd-aws: the two AWS reads a [[worker_pools]] worker makes, with its
+instance role and nothing but Python's standard library (no AWS CLI in the
+image).
+
+  boxd-aws ssm-get-path <path> <out dir>
+      Every parameter under <path> (decrypted), one file each in <out dir>,
+      named after the part of its name below <path>, mode 0600.
+  boxd-aws s3-get <bucket> <key> <out file>
+      One object, written atomically, mode 0600.
+  boxd-aws metadata <path>
+      An instance metadata value (IMDSv2), e.g. tags/instance/boxd:pool.
+
+Credentials, region and the instance's identity come from the instance
+metadata service (IMDSv2). Signing is AWS Signature Version 4.
+"""
+import datetime
+import hashlib
+import hmac
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+IMDS = "http://169.254.169.254"
+
+
+def _imds_token() -> str:
+    req = urllib.request.Request(f"{IMDS}/latest/api/token", method="PUT",
+                                 headers={"X-aws-ec2-metadata-token-ttl-seconds": "300"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return r.read().decode()
+
+
+def metadata(path: str) -> str:
+    """One IMDS value; retried, since IMDS can be slow right after boot."""
+    last = None
+    for _ in range(30):
+        try:
+            req = urllib.request.Request(f"{IMDS}/latest/meta-data/{path}",
+                                         headers={"X-aws-ec2-metadata-token": _imds_token()})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.read().decode()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise SystemExit(f"boxd-aws: no instance metadata at {path}")
+            last = e
+        except (urllib.error.URLError, OSError) as e:
+            last = e
+        time.sleep(2)
+    raise SystemExit(f"boxd-aws: instance metadata {path}: {last}")
+
+
+def _credentials() -> dict:
+    role = metadata("iam/security-credentials/").strip().splitlines()[0]
+    return json.loads(metadata(f"iam/security-credentials/{role}"))
+
+
+def _region() -> str:
+    return metadata("placement/region").strip()
+
+
+def _sign(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+
+def signed(method: str, service: str, host: str, path: str, query: dict, headers: dict,
+           body: bytes, creds: dict, region: str, now: datetime.datetime) -> tuple[str, dict]:
+    """The URL and the headers of a SigV4-signed request."""
+    amz_date, date = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(body).hexdigest()
+    headers = {**{k.lower(): v for k, v in headers.items()}, "host": host,
+               "x-amz-date": amz_date, "x-amz-security-token": creds["Token"],
+               "x-amz-content-sha256": payload_hash}
+    names = sorted(headers)
+    canon_headers = "".join(f"{h}:{str(headers[h]).strip()}\n" for h in names)
+    signed = ";".join(names)
+    canon_query = "&".join(f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(str(v), safe='-_.~')}"
+                           for k, v in sorted(query.items()))
+    canon = "\n".join([method, urllib.parse.quote(path, safe="/-_.~"), canon_query, canon_headers,
+                       signed, payload_hash])
+    scope = f"{date}/{region}/{service}/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope,
+                         hashlib.sha256(canon.encode()).hexdigest()])
+    k = _sign(("AWS4" + creds["SecretAccessKey"]).encode(), date)
+    for part in (region, service, "aws4_request"):
+        k = _sign(k, part)
+    sig = hmac.new(k, to_sign.encode(), hashlib.sha256).hexdigest()
+    headers["Authorization"] = (f"AWS4-HMAC-SHA256 Credential={creds['AccessKeyId']}/{scope}, "
+                                f"SignedHeaders={signed}, Signature={sig}")
+    url = f"https://{host}{urllib.parse.quote(path, safe='/-_.~')}"
+    if canon_query:
+        url += "?" + canon_query
+    return url, headers
+
+
+def _request(method: str, service: str, host: str, path: str, query: dict, headers: dict,
+             body: bytes, creds: dict, region: str):
+    url, headers = signed(method, service, host, path, query, headers, body, creds, region,
+                          datetime.datetime.now(datetime.timezone.utc))
+    del headers["host"]
+    req = urllib.request.Request(url, data=body if method != "GET" else None, method=method,
+                                 headers=headers)
+    return urllib.request.urlopen(req, timeout=60)
+
+
+def _write(path: str, data: bytes) -> None:
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+
+
+def ssm_get_path(path: str, out_dir: str) -> int:
+    creds, region = _credentials(), _region()
+    host = f"ssm.{region}.amazonaws.com"
+    if not path.endswith("/"):
+        path += "/"
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    n, token = 0, None
+    while True:
+        req = {"Path": path, "Recursive": True, "WithDecryption": True, "MaxResults": 10}
+        if token:
+            req["NextToken"] = token
+        try:
+            with _request("POST", "ssm", host, "/", {}, {
+                    "content-type": "application/x-amz-json-1.1",
+                    "x-amz-target": "AmazonSSM.GetParametersByPath"},
+                    json.dumps(req).encode(), creds, region) as r:
+                out = json.load(r)
+        except urllib.error.HTTPError as e:
+            raise SystemExit(f"boxd-aws: ssm GetParametersByPath {path}: {e.code} "
+                             f"{e.read().decode(errors='replace')[:500]}")
+        for p in out.get("Parameters", []):
+            name = p["Name"][len(path):]
+            if not name or "/" in name or name.startswith("."):
+                continue
+            _write(os.path.join(out_dir, name), p["Value"].encode())
+            n += 1
+        token = out.get("NextToken")
+        if not token:
+            break
+    print(f"boxd-aws: {n} parameter(s) from {path}")
+    return 0 if n else 1
+
+
+def s3_get(bucket: str, key: str, out: str) -> int:
+    creds, region = _credentials(), _region()
+    # Virtual-hosted style, or path style for a bucket name with dots (whose
+    # virtual host the bucket's TLS certificate doesn't cover).
+    if "." in bucket:
+        host, path = f"s3.{region}.amazonaws.com", f"/{bucket}/{key}"
+    else:
+        host, path = f"{bucket}.s3.{region}.amazonaws.com", f"/{key}"
+    try:
+        with _request("GET", "s3", host, path, {}, {}, b"", creds, region) as r:
+            data = r.read()
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f"boxd-aws: s3 get s3://{bucket}/{key}: {e.code} "
+                         f"{e.read().decode(errors='replace')[:500]}")
+    _write(out, data)
+    print(f"boxd-aws: {len(data)} bytes from s3://{bucket}/{key}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) == 3 and argv[0] == "ssm-get-path":
+        return ssm_get_path(argv[1], argv[2])
+    if len(argv) == 4 and argv[0] == "s3-get":
+        return s3_get(argv[1], argv[2], argv[3])
+    if len(argv) == 2 and argv[0] == "metadata":
+        print(metadata(argv[1]))
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

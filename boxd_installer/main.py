@@ -9,7 +9,8 @@ import shutil as _shutil
 import subprocess
 
 from . import (apply, assets, clouds, cluster, config, control_carry, license, local_ca, oidc,
-               remote_state, render, storage_engine, telemetry, tf, windows, windows_image)
+               remote_state, render, storage_engine, telemetry, tf, windows, windows_image,
+               worker_pools)
 from .state import State
 from .util import InstallError, log
 
@@ -65,11 +66,12 @@ def cmd_validate(args) -> int:
             "project or account can collide; rename them before the first apply.")
     # A [license].key_file that is missing or not a key stops here. No
     # terraform state here: workers without machine_type count as new ones.
-    if errs := telemetry.errors(cfg) + windows.errors(cfg):
+    if errs := (telemetry.errors(cfg) + windows.errors(cfg)
+                + worker_pools.license_errors(cfg)):
         raise InstallError("; ".join(errs))
     warnings = (license.free_tier_warnings(cfg, assume_new=True) + telemetry.warnings(cfg)
                 + config.network_warnings(cfg) + config.data_disk_warnings(cfg)
-                + config.storage_bucket_warnings(cfg))
+                + config.storage_bucket_warnings(cfg) + worker_pools.warnings(cfg))
     for warning in warnings:
         log(f"warning: {warning}")
     print("cluster.toml OK")
@@ -124,6 +126,8 @@ def cmd_destroy(args) -> int:
         state = State(args.state_dir)
         tfvars = os.path.join(args.out_dir, "terraform.tfvars.json")
         tf.init(cfg)
+        if cfg.cloud_name == "aws" and _had_pools(cfg, state):
+            _destroy_pools(cfg, state)
         if clouds.kubernetes(cfg):
             _destroy_gke_prepare(cfg, state, args.out_dir)
         elif not os.path.exists(tfvars):
@@ -148,6 +152,58 @@ def cmd_destroy(args) -> int:
     print("infra destroyed. Encrypted state (ids, keys) kept in the state "
           "bucket — delete the installer-state.enc object only if this "
           "cluster is gone for good.")
+    return 0
+
+def _had_pools(cfg, state) -> bool:
+    """[[worker_pools]] now, or at an apply before (a pool's record, or the
+    join token the first apply with one made)."""
+    from . import state as state_mod
+    return bool(worker_pools.declared(cfg.doc) or state.data.get("worker_pools")
+                or os.path.exists(os.path.join(state.keys_dir, state_mod.WORKER_JOIN_TOKEN)))
+
+def _destroy_pools(cfg, state) -> None:
+    """AWS, before terraform: what [[worker_pools]] made outside terraform.
+    The instances the autoscaler launched (terraform can't delete the
+    subnets, security group and roles while they run), the specs in SSM,
+    the worker payloads in the state bucket and the cluster's worker images."""
+    from . import ami, aws_pool
+    cluster.set_keys_dir(state.keys_dir)
+    try:
+        cluster.set_tf_outputs(tf.cached_outputs(state))
+    except InstallError:
+        pass
+    aws_pool.terminate_all(cfg, yes=True)
+    aws_pool.delete_all_specs(cfg)
+    aws_pool.delete_payloads(cfg)
+    ami.delete_all(cfg)
+    if state.data.pop("worker_pools", None) is not None:
+        state.save()
+
+def cmd_aws(args) -> int:
+    """`./boxd-install aws build-ami`: build the [[worker_pools]] pool's worker
+    image of the current release, as apply would (apply then puts it in the
+    launch template). `./boxd-install aws terminate-pool-instances [--yes]`:
+    terminate every instance the autoscaler launched, with what runs on them;
+    the autoscaler is paused first, and stays paused."""
+    cfg = config.load(args.cluster)
+    if cfg.cloud_name != "aws":
+        raise InstallError("`aws` commands are for an [aws] cluster")
+    from . import ami, aws_pool
+    with remote_state.synced(cfg, args.state_dir, rescue_dir=PULLED_STATE):
+        state = State(args.state_dir)
+        cluster.set_keys_dir(state.keys_dir)
+        if args.action == "terminate-pool-instances":
+            cluster.set_tf_outputs(tf.cached_outputs(state))
+            aws_pool.terminate_all(cfg, yes=args.yes)
+            return 0
+        p = worker_pools.pool(cfg)
+        if p is None:
+            raise InstallError("cluster.toml has no [[worker_pools]]")
+        tf.init(cfg)
+        tf_out = tf.read_outputs(cfg, state)
+        assets_root = assets.ensure(cfg, args.cache_dir, state)
+        image = ami.ensure(cfg, state, p, tf_out, assets_root, args.out_dir)
+    print(f"worker image {image}; the next apply puts it in the launch template")
     return 0
 
 def _destroy_gke_prepare(cfg, state, out_dir: str) -> None:
@@ -518,6 +574,11 @@ Changes take effect on the next `apply`.""")
                     help="TOML file (for `set`) / PEM file (for `set-github-key`) / "
                          "CA cert PEM (for `set-tls-ca`)")
     pp.add_argument("key", nargs="?", help="CA private key PEM (for `set-tls-ca`)")
+    pa2 = sub.add_parser("aws", help="[[worker_pools]] on AWS: build-ami, "
+                                     "terminate-pool-instances")
+    pa2.add_argument("action", choices=["build-ami", "terminate-pool-instances"])
+    pa2.add_argument("--yes", action="store_true",
+                     help="terminate-pool-instances: do it (without, it lists them)")
     pw = sub.add_parser("windows-image",
                         help="the tools-image part of ./boxd-install windows-image build")
     pw.add_argument("action", choices=["kit"])
@@ -562,7 +623,7 @@ Changes take effect on the next `apply`.""")
         rc = {"validate": cmd_validate, "render": cmd_render, "plan": cmd_plan,
               "apply": cmd_apply, "destroy": cmd_destroy, "ctl": cmd_ctl,
               "state": cmd_state, "providers": cmd_providers,
-              "windows-image": cmd_windows_image}[args.cmd](args)
+              "windows-image": cmd_windows_image, "aws": cmd_aws}[args.cmd](args)
     except InstallError as e:
         print(f"error: {e}", file=sys.stderr)
         rc = 1

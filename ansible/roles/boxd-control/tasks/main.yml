@@ -84,6 +84,31 @@
         group: "{{ boxd_group }}"
         recurse: true
 
+# [[worker_pools]]: the enrollment listener's certificate (state/keys,
+# State.ensure_enroll_pki), which the pool's new workers check against the
+# enrollment CA in their spec. Kept while the cluster has a join token.
+- name: Ensure /etc/boxd/tls exists (enrollment)
+  file:
+    path: /etc/boxd/tls
+    state: directory
+    owner: "{{ boxd_user }}"
+    group: "{{ boxd_group }}"
+    mode: "0750"
+  when: boxd_enrollment | default(false) | bool
+
+- name: Copy the enrollment certificate and key
+  copy:
+    src: "{{ boxd_tls_local_dir }}/{{ item }}"
+    dest: "/etc/boxd/tls/{{ item }}"
+    owner: "{{ boxd_user }}"
+    group: "{{ boxd_group }}"
+    mode: "0600"
+  loop:
+    - enroll.pem
+    - enroll.key
+  notify: restart boxd service
+  when: boxd_enrollment | default(false) | bool
+
 - name: Install boxd-control service
   import_role:
     name: boxd-common
@@ -132,3 +157,6 @@
     enabled: true
     state: started
     daemon_reload: true
+
+- name: The worker pool's autoscaler
+  include_tasks: autoscaler.yml

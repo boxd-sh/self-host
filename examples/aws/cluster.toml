@@ -153,6 +153,21 @@ data_disk_gb = 500                       # required on workers: VM disks live he
 # node, the device that holds its internal_ip, as instance types name it
 # differently: ens5, enp39s0 on m8i).
 
+# Worker pool — workers boxd launches and terminates by itself as the cluster
+# fills and empties (docs/REFERENCE.md "Worker pools (AWS)"). Needs
+# [network] mode = "routed", [storage_engine] with default_vm_storage =
+# "bucket" and hibernation_blobs = "auto", and a license key with
+# unlimited-worker-vcpus and bucket-storage. apply builds the pool's worker
+# image. Static [[nodes]] workers are optional next to it.
+#   [[worker_pools]]
+#   name         = "general"
+#   machine_type = "m8i.8xlarge"           # m8i, c8i or r8i
+#   data_disk_gb = 500
+#   min_nodes    = 1
+#   max_nodes    = 10
+# More availability zones for it, under [aws]:
+#   worker_subnets = [{ availability_zone = "us-east-1b", cidr = "10.70.16.0/20" }]
+
 # Machine sizes your users can pick. Without this table: 1 vCPU · 4 GiB,
 # 2 · 8 and 4 · 16. The list REPLACES the defaults (sizes left out are
 # removed on the next apply), so list every size you want. Memory-heavy sizes

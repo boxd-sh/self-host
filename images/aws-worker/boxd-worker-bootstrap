@@ -1,0 +1,225 @@
+#!/bin/bash
+# boxd-worker-bootstrap: every boot of a [[worker_pools]] worker, before
+# boxd-worker (boxd-worker-bootstrap.service).
+#
+# The image (the installer's worker-image.yml) has the release installed and
+# nothing of a cluster or a host. On the first boot this script reads the
+# instance's spec from SSM Parameter Store (the prefix its boxd:bootstrap-hash
+# tag names), enrolls with the controls (`boxd-worker enroll`), which answer
+# with the worker's node id and routed address, and writes /etc/boxd/worker.toml.
+# On every boot it mounts the data disk (making it on a blank one), copies the
+# release's data files onto it, turns the swap on and puts back the host's
+# firewall and NAT rules. A reboot after enrollment reads nothing from AWS.
+#
+# Log: /var/log/boxd-bootstrap.log. Exit non-zero and boxd-worker does not
+# start; the autoscaler replaces an instance that never becomes ready.
+set -euo pipefail
+umask 077
+
+LOG=/var/log/boxd-bootstrap.log
+exec > >(tee -a "$LOG") 2>&1
+
+STATE=/var/lib/boxd-bootstrap
+SPEC=/etc/boxd/spec
+DATA=/mnt/boxd-data
+LABEL=boxd-data
+ENROLL_DEADLINE_SECS=${ENROLL_DEADLINE_SECS:-1200}
+
+log() { echo "$(date -u +%FT%TZ) boxd-bootstrap: $*"; }
+fail() { log "FAILED: $*"; exit 1; }
+md() { /usr/local/sbin/boxd-aws metadata "$1"; }
+
+mkdir -p "$STATE"
+chmod 0700 "$STATE"
+
+# ---- who this instance is ---------------------------------------------------------------
+IID=$(md instance-id)
+IP=$(md local-ipv4)
+CLUSTER=$(md tags/instance/boxd:cluster)
+BHASH=$(md tags/instance/boxd:bootstrap-hash)
+IHASH=$(md tags/instance/boxd:infra-spec-hash)
+LAUNCH=$(md tags/instance/boxd:launch-id)
+NIC=$(ip -o -4 addr show to "$IP/32" | awk '{print $2; exit}')
+[ -n "$NIC" ] || fail "no network device holds $IP"
+log "instance $IID ($IP on $NIC), cluster $CLUSTER, launch $LAUNCH, spec $BHASH, infra $IHASH"
+
+# ---- the spec (first boot) --------------------------------------------------------------
+# One file per SSM parameter; a value SSM's 4 KB limit split is <name>.0, <name>.1, ...
+join_chunks() {
+  local dir=$1 base
+  for f in "$dir"/*.0; do
+    [ -e "$f" ] || continue
+    base=${f%.0}
+    : >"$base"
+    local i=0
+    while [ -e "$base.$i" ]; do
+      cat "$base.$i" >>"$base"
+      rm -f "$base.$i"
+      i=$((i + 1))
+    done
+  done
+}
+
+if [ ! -e "$STATE/spec" ]; then
+  rm -rf "$SPEC.new"
+  /usr/local/sbin/boxd-aws ssm-get-path "/boxd/$CLUSTER/worker/specs/$BHASH/" "$SPEC.new" \
+    || fail "no spec at /boxd/$CLUSTER/worker/specs/$BHASH/ (the instance role reads it; apply publishes it)"
+  join_chunks "$SPEC.new"
+  for need in controls join-token enroll-ca.pem egress-ca.pem egress-ca.key \
+      worker.template.toml routed-fw-args routed-pool data-disk swap-gb ksm; do
+    [ -e "$SPEC.new/$need" ] || fail "the spec has no $need"
+  done
+  rm -rf "$SPEC"
+  mv "$SPEC.new" "$SPEC"
+  chmod 0700 "$SPEC"
+  touch "$STATE/spec"
+  log "spec $BHASH read"
+fi
+spec() { cat "$SPEC/$1"; }
+
+# ---- the data disk (every boot) ---------------------------------------------------------
+root_disk() {
+  local src
+  src=$(findmnt -no SOURCE /)
+  lsblk -no PKNAME "$src" 2>/dev/null | head -1
+}
+
+mount_data() {
+  mountpoint -q "$DATA" && return 0
+  mkdir -p "$DATA"
+  local kind dev
+  kind=$(spec data-disk)
+  if ! blkid -L "$LABEL" >/dev/null 2>&1; then
+    mdadm --assemble --scan >/dev/null 2>&1 || true
+    udevadm settle
+  fi
+  if ! blkid -L "$LABEL" >/dev/null 2>&1; then
+    local -a disks=()
+    if [ "$kind" = instance-store ]; then
+      mapfile -t disks < <(lsblk -dpno NAME,MODEL | awk '/Amazon EC2 NVMe Instance Storage/ {print $1}')
+    else
+      local root
+      root=$(root_disk)
+      mapfile -t disks < <(lsblk -dpno NAME,TYPE,MODEL | awk -v r="/dev/$root" \
+        '$2 == "disk" && $1 != r && /Amazon Elastic Block Store/ {print $1}')
+    fi
+    (( ${#disks[@]} > 0 )) || fail "no data disk ($kind) on this instance"
+    for d in "${disks[@]}"; do
+      if mdadm --examine "$d" >/dev/null 2>&1 || blkid "$d" >/dev/null 2>&1; then
+        fail "$d holds data that is not the $LABEL filesystem; refusing to wipe it"
+      fi
+    done
+    if (( ${#disks[@]} == 1 )); then
+      dev=${disks[0]}
+    else
+      [ "$kind" = instance-store ] || fail "more than one empty EBS disk: ${disks[*]}"
+      mdadm --create "/dev/md/$LABEL" --run --level=0 --chunk=256 \
+        --raid-devices=${#disks[@]} --name="$LABEL" "${disks[@]}"
+      dev=/dev/md/$LABEL
+    fi
+    log "making the data disk on ${disks[*]} ($kind)"
+    mkfs.xfs -f -L "$LABEL" "$dev" >/dev/null
+    udevadm settle
+  fi
+  mount -o noatime,nodiratime,discard "LABEL=$LABEL" "$DATA"
+  log "data disk mounted at $DATA"
+}
+mount_data
+
+# What the release puts on the data disk (the kernel, the initrd, the in-VM
+# CLIs, the automations registry): from the image's seed, which an in-place
+# upgrade replaces too, so a new data disk gets the current release.
+/usr/local/sbin/boxd-worker-seed
+
+# ---- swap and KSM (every boot) ----------------------------------------------------------
+i=0
+for gb in $(spec swap-gb); do
+  f=$DATA/swap$i
+  if [ ! -e "$f" ]; then
+    log "making ${gb}G swap file $f"
+    fallocate -l "${gb}G" "$f"
+    chmod 0600 "$f"
+    mkswap "$f" >/dev/null
+  fi
+  swapon --show=NAME --noheadings | grep -qx "$f" || swapon "$f"
+  i=$((i + 1))
+done
+
+if [ "$(spec ksm)" = true ]; then
+  cat >/etc/tmpfiles.d/boxd-ksm.conf <<'EOF'
+w /sys/kernel/mm/ksm/pages_to_scan - - - - 4000
+w /sys/kernel/mm/ksm/sleep_millisecs - - - - 20
+w /sys/kernel/mm/ksm/use_zero_pages - - - - 1
+w /sys/kernel/mm/ksm/run - - - - 1
+EOF
+  chmod 0644 /etc/tmpfiles.d/boxd-ksm.conf
+  systemd-tmpfiles --create /etc/tmpfiles.d/boxd-ksm.conf
+fi
+
+# ---- the host's rules (every boot) ------------------------------------------------------
+# As roles/boxd-worker/tasks/routed-network.yml, at the top of their chains
+# (Docker's FORWARD policy is DROP, and its chains come first otherwise).
+POOL=$(spec routed-pool)
+rule() {  # rule <table> <chain> <args...>: insert at the top unless present
+  local table=$1 chain=$2; shift 2
+  iptables -t "$table" -C "$chain" "$@" 2>/dev/null || iptables -t "$table" -I "$chain" 1 "$@"
+}
+rule nat POSTROUTING -s "$POOL" ! -d 10.0.0.0/8 -j MASQUERADE
+rule filter INPUT -i "$NIC" -p udp --dport 6081 -j ACCEPT
+rule filter FORWARD -o boxd0 -j ACCEPT
+rule filter FORWARD -i geneve0 -j ACCEPT
+rule filter FORWARD -i tap+ -j ACCEPT
+rule filter FORWARD -i tap+ -d 169.254.169.254 -j DROP
+
+# ---- files the services read (every boot: a new spec never reaches a running worker) ----
+install -d -m 0750 -o boxd -g boxd /etc/boxd /etc/boxd/tls
+printf 'BOXD_GUEST_FW_ARGS=%s\n' "$(spec routed-fw-args)" >/etc/boxd/guest-fw.env
+chmod 0644 /etc/boxd/guest-fw.env
+install -m 0644 "$SPEC/worker.env" /etc/boxd/worker.env
+if [ -e "$SPEC/bucket.toml" ]; then
+  install -m 0600 -o boxd -g boxd "$SPEC/bucket.toml" /etc/boxd/bucket.toml
+fi
+if [ -e "$SPEC/github-app.pem" ]; then
+  install -m 0600 -o boxd -g boxd "$SPEC/github-app.pem" /etc/boxd/tls/github-app.pem
+fi
+# The relay for private services, when the cluster has them. Not waited for:
+# it starts after the guest firewall, which starts after this script.
+if grep -q -- '--relay-user' "$SPEC/routed-fw-args"; then
+  systemctl enable boxd-relay.service >/dev/null 2>&1
+  systemctl start --no-block boxd-relay.service
+fi
+
+# ---- enrollment (first boot) ------------------------------------------------------------
+if [ ! -e "$STATE/enrolled" ]; then
+  hostnamectl set-hostname "$CLUSTER-dyn-$IID"
+  sed -i "/^127\.0\.1\.1\s/d" /etc/hosts
+  echo "127.0.1.1 $CLUSTER-dyn-$IID" >>/etc/hosts
+
+  args=()
+  for c in $(spec controls); do args+=(--control "$c"); done
+  deadline=$(( $(date +%s) + ENROLL_DEADLINE_SECS ))
+  while :; do
+    rc=0
+    /usr/local/bin/boxd-worker enroll "${args[@]}" \
+      --ca-cert "$SPEC/enroll-ca.pem" --join-token-file "$SPEC/join-token" \
+      --provider-id "$IID" --bootstrap-hash "$BHASH" --infra-spec-hash "$IHASH" \
+      --base "$SPEC/worker.template.toml" \
+      --egress-ca-cert "$SPEC/egress-ca.pem" --egress-ca-key "$SPEC/egress-ca.key" \
+      --raft-port 7000 --out /etc/boxd/worker.toml.enrolled --timeout 120 || rc=$?
+    case $rc in
+      0) break ;;
+      1) fail "the cluster refused the enrollment (see above)" ;;
+      *) (( $(date +%s) < deadline )) || fail "no answer from the controls in ${ENROLL_DEADLINE_SECS}s"
+         log "enroll timed out; trying again"; sleep 15 ;;
+    esac
+  done
+  sed "s/@boxd_node_interface@/$NIC/g" /etc/boxd/worker.toml.enrolled >/etc/boxd/worker.toml.new
+  rm -f /etc/boxd/worker.toml.enrolled
+  chown boxd:boxd /etc/boxd/worker.toml.new
+  chmod 0600 /etc/boxd/worker.toml.new
+  mv /etc/boxd/worker.toml.new /etc/boxd/worker.toml
+  touch "$STATE/enrolled"
+  log "enrolled; worker.toml written"
+fi
+
+log "done"

@@ -34,6 +34,7 @@
     - { name: net.ipv4.conf.default.rp_filter, value: "2" }
 
 - name: Block VM access to cloud metadata service (routed)
+  when: not (boxd_image_build | bool)
   iptables:
     chain: FORWARD
     in_interface: tap+
@@ -42,6 +43,7 @@
     state: present
 
 - name: Allow forwarding from machines' taps
+  when: not (boxd_image_build | bool)
   iptables:
     chain: FORWARD
     in_interface: tap+
@@ -49,6 +51,7 @@
     state: present
 
 - name: Allow forwarding from the Geneve tunnel
+  when: not (boxd_image_build | bool)
   iptables:
     chain: FORWARD
     in_interface: geneve0
@@ -56,6 +59,7 @@
     state: present
 
 - name: Allow forwarding to machines (boxd0)
+  when: not (boxd_image_build | bool)
   iptables:
     chain: FORWARD
     out_interface: boxd0
@@ -63,6 +67,7 @@
     state: present
 
 - name: Allow Geneve from the private network
+  when: not (boxd_image_build | bool)
   iptables:
     chain: INPUT
     in_interface: "{{ vrack_interface }}"
@@ -71,10 +76,13 @@
     jump: ACCEPT
     state: present
 
+# A pool worker's image has none of these: its boot script adds them (the NIC
+# and the pool are its host's and its cluster's).
 # Machines' traffic to the internet leaves with this worker's address. Inside
 # 10/8 (other machines, the proxies' host addresses) it keeps its own: what
 # the guest firewall lets through there is meant to see the guest's address.
 - name: NAT for VM outbound traffic (routed)
+  when: not (boxd_image_build | bool)
   iptables:
     table: nat
     chain: POSTROUTING
