@@ -338,6 +338,18 @@ def _run_on(cfg, iid: str, lines: list[str]) -> tuple[str, str]:
     return "TimedOut", ""
 
 
+def upgrade_report(output: str, failed: bool) -> list[str]:
+    """What apply shows of a worker's upgrade output: every line upgrade.sh
+    logs (boxd-upgrade: ...), and after a failure the last 30 others too (the
+    journal it prints), in order. curl's failed health probes are left out:
+    one a second for a minute would push everything else away."""
+    lines = [ln for ln in output.strip().splitlines()
+             if ln.strip() and not ln.startswith("curl: (")]
+    ours = {k for k, ln in enumerate(lines) if ln.startswith("boxd-upgrade:")}
+    rest = [k for k in range(len(lines)) if k not in ours][-30:] if failed else []
+    return [lines[k] for k in sorted(ours | set(rest))]
+
+
 def upgrade_workers(cfg, payload: dict, pool: str) -> list[str]:
     """Upgrade every running pool worker in place, one at a time; the ids
     done. Stops at the first failure (that worker is back on its old files:
@@ -356,15 +368,15 @@ def upgrade_workers(cfg, payload: dict, pool: str) -> list[str]:
     for n, i in enumerate(found, 1):
         log(f"worker pools: upgrading {i['id']} ({i['ip']}) in place, {n} of {len(found)}")
         status, output = _run_on(cfg, i["id"], lines)
-        for line in output.strip().splitlines()[-8:]:
+        for line in upgrade_report(output, failed=status != "Success"):
             log(f"  {i['id']}: {line}")
         if status != "Success":
             raise InstallError(
                 f"worker pools: the upgrade of {i['id']} ended {status}; it is back on its "
-                "previous release. The workers after it were not upgraded; the autoscaler is "
+                "previous release (its output is above; `journalctl -u boxd-worker` on the "
+                "instance has more). The workers after it were not upgraded; the autoscaler is "
                 "paused until the next apply finishes (`boxd-ctl autoscaler resume` to resume "
-                "it now). Its log: /var/log/boxd-bootstrap.log and `journalctl -u boxd-worker` "
-                "on the instance")
+                "it now)")
         if "skipped:" in output:
             continue
         got = parse_installed(output)

@@ -763,6 +763,34 @@ class UpgradeScript(unittest.TestCase):
         self.assertIn("does not match its SHA256SUMS", out.stdout + out.stderr)
 
 
+class UpgradeReport(unittest.TestCase):
+    """What apply prints of a worker's upgrade: the rollback must stay visible
+    past a minute of failed health probes."""
+    FAILED = "\n".join(
+        ["boxd-upgrade: installed boxd-worker " + "a" * 64]
+        + ["curl: (7) Failed to connect to 127.0.0.1 port 9104 after 0 ms: Couldn't connect"] * 60
+        + ["boxd-upgrade: boxd-worker is not healthy 60s after the restart"]
+        + [f"Dec 21 18:03:{k:02d} host boxd-worker[1]: line {k}" for k in range(40)]
+        + ["boxd-upgrade: restoring the previous files"])
+
+    def test_a_failure_keeps_every_upgrade_line_and_the_journal_tail_without_curl(self):
+        got = aws_pool.upgrade_report(self.FAILED, failed=True)
+        self.assertEqual([ln for ln in got if ln.startswith("boxd-upgrade:")],
+                         ["boxd-upgrade: installed boxd-worker " + "a" * 64,
+                          "boxd-upgrade: boxd-worker is not healthy 60s after the restart",
+                          "boxd-upgrade: restoring the previous files"])
+        self.assertFalse([ln for ln in got if ln.startswith("curl:")])
+        journal = [ln for ln in got if "boxd-worker[1]" in ln]
+        self.assertEqual((len(journal), journal[0][-7:], journal[-1][-7:]), (30, "line 10", "line 39"))
+        self.assertEqual(got[-1], "boxd-upgrade: restoring the previous files")
+
+    def test_a_success_shows_only_the_upgrade_lines(self):
+        out = "noise\nboxd-upgrade: installed boxd-worker x\nboxd-upgrade: upgraded 1 file(s)\n"
+        self.assertEqual(aws_pool.upgrade_report(out, failed=False),
+                         ["boxd-upgrade: installed boxd-worker x",
+                          "boxd-upgrade: upgraded 1 file(s)"])
+
+
 class UpgradeLoop(unittest.TestCase):
     """apply's side: one worker at a time, stop at the first failure, check what it installed."""
     def setUp(self):
