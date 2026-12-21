@@ -4,6 +4,7 @@ make are at the end. The commands themselves are main.py."""
 import os
 import shutil
 import sys
+import time
 
 from . import (ansible, assets, clouds, cluster, composio, config, control_carry, license,
                private_services, remote_state, render, storage_engine, telemetry, tf, windows,
@@ -88,6 +89,9 @@ def _infrastructure(cfg, args, state, removals, assets_root: str) -> dict:
         check_pool_removed(cfg)
     if pool is not None:
         from . import ami as ami_mod
+        if cfg.cloud_name == "aws" and state.data.get("worker_pools"):
+            tf.init(cfg)
+            leave_worker_subnets(cfg, state)
         # Before terraform moves the launch template to a new image: no worker
         # starts on the old release meanwhile and misses the in-place upgrade.
         pause_for_upgrade(cfg, state, pool)
@@ -355,6 +359,12 @@ def plan(cfg, args) -> int:
         else:
             check_private_service_bridges(cfg, state)
             path = _plan_instances(cfg, state, args.out_dir)
+            if worker_pools.pool(cfg) is not None and cfg.cloud_name == "aws":
+                leaving = clouds.CLOUDS["aws"].worker_subnets_leaving(cfg.cloud,
+                                                                      tf.worker_subnets(cfg))
+                # plan opens no connection to the nodes: instance ids only.
+                if why := leaving_subnets_error(cfg, leaving, names=False):
+                    log(f"warning: apply will refuse this: {why}")
             control = {n.name for n in cfg.nodes_with("control")}
             if replaced := [n for n in
                             control_carry.replaced_nodes(control_carry.plan_json(cfg, path))
@@ -623,6 +633,66 @@ def check_pool_removed(cfg) -> None:
             "the table back and apply. Removing a pool from a cluster that stays up isn't "
             "supported yet; ./boxd-install destroy removes it with the cluster")
 
+# After a pause, a launch the autoscaler had already begun shows in EC2 by now.
+PAUSE_SETTLE_SECS = 20
+
+def _who(i: dict) -> str:
+    return f"{i['worker']} ({i['id']})" if i["worker"] else i["id"]
+
+def leaving_subnets_error(cfg, leaving: dict[str, str], names: bool = True) -> str | None:
+    """Why terraform can't delete these worker subnets ({zone: cidr}) now: AWS
+    keeps a subnet that has an instance in it."""
+    from . import aws_pool
+    left = aws_pool.in_zones(cfg, leaving, names) if leaving else []
+    if not left:
+        return None
+    zones = sorted({i["zone"] for i in left})
+    entries = ", ".join(f'{{ availability_zone = "{z}", cidr = "{leaving[z]}", launch = false }}'
+                        for z in zones)
+    drains = "\n".join(f"    ./boxd-install ctl -- autoscaler drain {i['worker'] or '<worker>'}"
+                       for i in left)
+    return (f"[aws] worker_subnets drops or changes the subnet in {', '.join(zones)}, but "
+            f"{len(left)} pool worker(s) still run there: {', '.join(map(_who, left))}. AWS "
+            "doesn't delete a subnet in use. To empty it first:\n"
+            f"  1. put back {entries} and apply: no new worker starts there\n"
+            f"  2. move the machines off and retire the workers:\n{drains}\n"
+            "  3. once `./boxd-install ctl -- autoscaler status` no longer lists them, remove "
+            "or change the entry and apply")
+
+def leave_worker_subnets(cfg, state) -> None:
+    """Before terraform deletes a worker subnet: refused while a pool worker runs
+    in it. The autoscaler, which has the old list of subnets until the
+    converge, is paused from here (finish_pools resumes it), so it launches
+    nothing there meanwhile."""
+    leaving = clouds.CLOUDS["aws"].worker_subnets_leaving(cfg.cloud, tf.worker_subnets(cfg))
+    if not leaving:
+        return
+    if why := leaving_subnets_error(cfg, leaving):
+        raise InstallError(why)
+    if not pause_autoscaler(cfg, state):
+        return
+    time.sleep(PAUSE_SETTLE_SECS)
+    if why := leaving_subnets_error(cfg, leaving):
+        # Nothing has changed yet, and a drain needs the autoscaler running.
+        cluster.ctl(cfg, "autoscaler resume")
+        state.data.pop(AUTOSCALER_PAUSED, None)
+        state.save()
+        raise InstallError(why)
+
+def pause_autoscaler(cfg, state) -> bool:
+    """Pause the autoscaler for the rest of the apply, recorded as apply's.
+    False when it was paused already: an earlier apply's pause stands, and an
+    operator's is theirs, left as it is and not resumed after."""
+    if state.data.get(AUTOSCALER_PAUSED):
+        return False
+    status = cluster.ctl(cfg, "autoscaler status", check=False, quiet=True)
+    if autoscaler_paused(status.stdout or ""):
+        return False
+    cluster.ctl(cfg, "autoscaler pause")
+    state.data[AUTOSCALER_PAUSED] = True
+    state.save()
+    return True
+
 def pause_for_upgrade(cfg, state, p: dict) -> bool:
     """Whether the pool's workers are due this release in place (it is new
     to the pool, or the last apply stopped before recording it, and some
@@ -635,12 +705,7 @@ def pause_for_upgrade(cfg, state, p: dict) -> bool:
     if not state.data.get(AUTOSCALER_PAUSED):
         if not aws_pool.instances(cfg, p["name"], states="pending,running"):
             return False
-        status = cluster.ctl(cfg, "autoscaler status", check=False, quiet=True)
-        # An operator's pause is theirs: left as it is, and not resumed after.
-        if not autoscaler_paused(status.stdout or ""):
-            cluster.ctl(cfg, "autoscaler pause")
-            state.data[AUTOSCALER_PAUSED] = True
-            state.save()
+        pause_autoscaler(cfg, state)
     return True
 
 def upgrade_pool_workers(cfg, args, state, assets_root: str) -> None:
@@ -700,6 +765,12 @@ def finish_pools(cfg, state, r, tf_out: dict, assets_root: str) -> list[str]:
         notes.append(f"Worker pool {p['name']}: its workers run an older host kernel, machine "
                      "type or disk layout than new ones get. To replace them one at a time, "
                      f"machines moving off first: boxd-ctl autoscaler roll {p['name']}")
+    closed = {s["availability_zone"] for s in clouds.CLOUDS["aws"].worker_subnets(cfg.cloud)
+              if not s["launch"]}
+    if left := aws_pool.in_zones(cfg, closed) if closed else []:
+        notes.append(f"Worker pool {p['name']}: {', '.join(map(_who, left))} still run in a "
+                     "worker subnet with launch = false. To empty it, machines moving off "
+                     "first: boxd-ctl autoscaler drain <worker>")
     rec.update({"bootstrap_hash": bhash, "infra_spec_hash": ihash,
                 "release": cfg.assets_version,
                 "launch_template_version": str(lt["launch_template_version"])})

@@ -428,9 +428,11 @@ def _validate_worker_subnets(doc: dict, errs: list[str]) -> None:
     zones = set()
     for i, x in enumerate(subs):
         where = f"[aws].worker_subnets[{i}]"
-        extra = set(x) - {"availability_zone", "cidr"}
+        extra = set(x) - {"availability_zone", "cidr", "launch"}
         if extra:
             errs.append(f"{where}: unknown key(s) {', '.join(sorted(extra))}")
+        if not isinstance(x.get("launch", True), bool):
+            errs.append(f"{where}.launch must be true or false (false: no new workers there)")
         az = x.get("availability_zone")
         if not (isinstance(az, str) and az.startswith(aws["region"])):
             errs.append(f"{where}.availability_zone must be a zone of {aws['region']}, e.g. "
@@ -455,8 +457,16 @@ def _validate_worker_subnets(doc: dict, errs: list[str]) -> None:
 
 def worker_subnets(aws: dict) -> list[dict]:
     """[aws] worker_subnets, for terraform (a VPC apply makes)."""
-    return [{"availability_zone": x["availability_zone"], "cidr": x["cidr"]}
+    return [{"availability_zone": x["availability_zone"], "cidr": x["cidr"],
+             "launch": x.get("launch", True)}
             for x in aws.get("worker_subnets", [])]
+
+def worker_subnets_leaving(aws: dict, have: dict[str, str]) -> dict[str, str]:
+    """The worker subnets terraform would delete or replace, {zone: cidr}: those
+    in its state (tf.worker_subnets) whose entry is gone or has another cidr."""
+    want = {x["availability_zone"]: ipaddress.ip_network(x["cidr"]) for x in worker_subnets(aws)}
+    return {az: cidr for az, cidr in sorted(have.items())
+            if want.get(az) != ipaddress.ip_network(cidr)}
 
 def _network_tfvars(aws: dict) -> dict:
     """The VPC terraform makes, or with vpc_id the existing one's ids."""

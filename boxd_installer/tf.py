@@ -130,6 +130,19 @@ def state_data_volumes(raw_state: dict) -> set[str]:
             and r.get("mode") == "managed"
             for inst in r.get("instances", []) if isinstance(inst.get("index_key"), str)}
 
+def worker_subnets(cfg) -> dict[str, str]:
+    """The worker subnets (aws_subnet.worker) in the terraform state, {zone:
+    cidr}; empty before the first apply. Needs `init`."""
+    res = _tf(cfg, "state", "pull", capture=True, quiet=True)
+    return state_worker_subnets(json.loads(res.stdout or "{}"))
+
+def state_worker_subnets(raw_state: dict) -> dict[str, str]:
+    """worker_subnets from a raw terraform state (format version 4)."""
+    return {inst["index_key"]: inst["attributes"]["cidr_block"]
+            for r in raw_state.get("resources", [])
+            if (r.get("mode"), r.get("type"), r.get("name")) == ("managed", "aws_subnet", "worker")
+            for inst in r.get("instances", [])}
+
 def network(cfg) -> tuple[str | None, dict]:
     """Which VPC the cluster in the terraform state runs in, and the existing
     VPC's and subnets' ids there. Needs `init`."""

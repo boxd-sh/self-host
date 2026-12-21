@@ -164,6 +164,28 @@ run "pool_with_image" {
   }
 }
 
+run "a_subnet_with_launch_off_stays_and_gets_no_launches" {
+  command = apply
+  variables {
+    worker_pools = [{ name = "general", machine_type = "m8i.8xlarge", ami = "ami-0aaaaaaaaaaaaaaaa",
+    instance_store = false, data_disk_gb = 500, boot_disk_gb = 200 }]
+    worker_subnets = [{ availability_zone = "us-east-1b", cidr = "10.70.16.0/20" },
+    { availability_zone = "us-east-1c", cidr = "10.70.32.0/20", launch = false }]
+  }
+  assert {
+    condition     = contains(run.pool_with_image.worker_subnet_ids, aws_subnet.worker["us-east-1c"].id)
+    error_message = "the subnet is kept as it is"
+  }
+  assert {
+    condition     = join(",", output.worker_subnet_ids) == "${aws_subnet.private[0].id},${aws_subnet.worker["us-east-1b"].id}"
+    error_message = "the autoscaler launches only in the others"
+  }
+  assert {
+    condition     = strcontains(aws_iam_role_policy.autoscaler[0].policy, "subnet/${aws_subnet.worker["us-east-1c"].id}")
+    error_message = "its policy covers the subnet until it is gone"
+  }
+}
+
 run "instance_store_pool" {
   command = plan
   variables {

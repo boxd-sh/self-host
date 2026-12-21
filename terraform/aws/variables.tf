@@ -179,10 +179,12 @@ variable "worker_pools" {
 
 # [aws] worker_subnets: more private subnets for a pool's workers, one per
 # availability zone, in the VPC apply makes (routed through its NAT gateway).
+# launch = false keeps the subnet and launches nothing more in it.
 variable "worker_subnets" {
   type = list(object({
     availability_zone = string
     cidr              = string
+    launch            = optional(bool, true)
   }))
   default = []
 }

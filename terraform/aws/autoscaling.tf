@@ -10,7 +10,15 @@ locals {
   pools_on = length(var.worker_pools) > 0
   # Pools that have an image: only they get a launch template.
   launchable_pools = { for p in var.worker_pools : p.name => p if p.ami != "" }
+  # Where the autoscaler launches: not in a subnet with launch = false.
+  launch_zones = [for s in var.worker_subnets : s.availability_zone if s.launch]
   worker_subnet_ids = local.pools_on ? concat([local.private_subnet_id],
+    local.create_network ? [for az in sort(keys(aws_subnet.worker)) : aws_subnet.worker[az].id if contains(local.launch_zones, az)]
+  : var.worker_subnet_ids) : []
+  # What its policy allows: every worker subnet that exists. Terraform changes
+  # the policy before the converge gives the autoscaler its new list, and a
+  # launch refused in between would count as a failed one.
+  allowed_subnet_ids = local.pools_on ? concat([local.private_subnet_id],
     local.create_network ? [for az in sort(keys(aws_subnet.worker)) : aws_subnet.worker[az].id]
   : var.worker_subnet_ids) : []
   account_id = data.aws_caller_identity.current.account_id
@@ -213,7 +221,7 @@ resource "aws_iam_role_policy" "autoscaler" {
         Action = "ec2:RunInstances"
         Resource = concat(
           [for lt in aws_launch_template.worker_pool : lt.arn],
-          [for s in local.worker_subnet_ids : "${local.ec2_arn}:subnet/${s}"],
+          [for s in local.allowed_subnet_ids : "${local.ec2_arn}:subnet/${s}"],
           [aws_security_group.internal.arn, aws_key_pair.deploy.arn,
           "${local.ec2_arn}:network-interface/*"],
         )
