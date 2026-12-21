@@ -1879,7 +1879,7 @@ clusters:
 | `prefetch_timeout_secs` | 180 | a ready worker takes machines once it has the default templates, or after this long without them |
 | `vanished_report_stale_secs` | 180 | a worker whose instance is gone and that hasn't reported this long is retired |
 | `impaired_timeout_secs` | 300 | so is one whose instance has failed its EC2 status checks this long |
-| `max_vanished_retire_per_tick` | 1 | at most this many such retirements at a time; losing half the pool or more, or more than one zone, stops them altogether (an outage, not a bad host) |
+| `max_vanished_retire_per_tick` | 1 | at most this many such retirements at a time. Losing half the pool or more, all of it, or workers in more than one zone at once stops them altogether, reporting or not (an outage, not a bad host), until `boxd-ctl autoscaler reset-circuit` |
 | `retire_stopped_instances` | false | true: a pool instance stopped from the console is retired too |
 | `max_consecutive_launch_failures` | 3 | that many workers in a row from one spec never ready: no more launches of that spec until the next apply changes it, or `boxd-ctl autoscaler reset-circuit` |
 | `snapshot_guard_pct` | 85 | no launch while the control nodes' state snapshot is at this percentage of its limit or more |
@@ -1957,14 +1957,16 @@ boxd-ctl autoscaler roll general
 
 #### Operating the pool
 
-On a control node:
+On the leading control node (the autoscaler's commands answer only there:
+`boxd-ctl status` says which node leads; `./boxd-install ctl -- autoscaler …`
+finds it for you):
 
 ```sh
 boxd-ctl autoscaler status         # the pool's spec, its workers, pause and breaker state
 boxd-ctl autoscaler pause          # no launches, drains or retirements; resume undoes it
 boxd-ctl autoscaler disable        # off until enable (the next apply enables it again)
 boxd-ctl autoscaler cancel-drain   # keep the worker being drained
-boxd-ctl autoscaler reset-circuit  # launch again after max_consecutive_launch_failures
+boxd-ctl autoscaler reset-circuit  # after a breaker stopped it (status says which, and why)
 ```
 
 `journalctl -u boxd-autoscaler` on the leading control shows its decisions,
@@ -1983,6 +1985,11 @@ that are gone, and the autoscaler stays paused):
 ./boxd-install aws terminate-pool-instances          # lists them
 ./boxd-install aws terminate-pool-instances --yes    # pauses the autoscaler, terminates them
 ```
+
+After `boxd-ctl autoscaler resume`, the autoscaler finds those workers gone
+and, since they are most of the pool, its breaker stops it. `boxd-ctl
+autoscaler reset-circuit` accepts the loss: it then retires them one at a time
+and launches the pool's minimum again.
 
 ### VM backups
 

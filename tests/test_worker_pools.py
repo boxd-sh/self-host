@@ -1138,3 +1138,58 @@ class Ansible(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AutoscalerVerbsOnTheLeader(unittest.TestCase):
+    """The autoscaler's RPCs answer only on the raft leader; a control restart
+    moves leadership, so apply must not assume the first control leads."""
+
+    def setUp(self):
+        from boxd_installer import cluster
+        self.cluster = cluster
+        self.cfg = mock.Mock()
+        self.c0, self.c1 = mock.Mock(name="control-0"), mock.Mock(name="control-1")
+        self.cfg.nodes_with.return_value = [self.c0, self.c1]
+        self.calls = []
+
+    def res(self, rc=0, out="", err=""):
+        return mock.Mock(returncode=rc, stdout=out, stderr=err)
+
+    def test_autoscaler_verbs_go_to_the_leader_others_to_the_first_control(self):
+        def on(cfg, node, cmd, **kw):
+            self.calls.append((node, cmd))
+            return self.res()
+        with mock.patch.object(self.cluster, "ctl_on", side_effect=on), \
+                mock.patch.object(self.cluster, "leader_node", return_value=self.c1):
+            self.cluster.ctl(self.cfg, "autoscaler set-spec general --min-nodes 1")
+            self.cluster.ctl(self.cfg, "autoscaler status", check=False, quiet=True)
+            self.cluster.ctl(self.cfg, "template list")
+        self.assertEqual(self.calls, [(self.c1, "autoscaler set-spec general --min-nodes 1"),
+                                      (self.c1, "autoscaler status"),
+                                      (self.c0, "template list")])
+
+    def test_a_leader_change_in_between_is_retried_on_the_new_leader(self):
+        leaders = iter([self.c0, self.c1])
+        def on(cfg, node, cmd, **kw):
+            self.calls.append(node)
+            if node is self.c0:
+                return self.res(1, err="Error: not the leader: node 8 (10.72.1.11:7000) leads; "
+                                       "run this on its control node")
+            return self.res(out="ok")
+        with mock.patch.object(self.cluster, "ctl_on", side_effect=on), \
+                mock.patch.object(self.cluster, "leader_node", side_effect=lambda cfg: next(leaders)), \
+                mock.patch.object(self.cluster.time, "sleep"):
+            res = self.cluster.ctl(self.cfg, "autoscaler enable")
+        self.assertEqual((self.calls, res.stdout), ([self.c0, self.c1], "ok"))
+
+    def test_another_failure_is_not_retried_and_raises_with_its_words(self):
+        def on(cfg, node, cmd, **kw):
+            self.calls.append(node)
+            return self.res(1, err="Error: unknown pool")
+        with mock.patch.object(self.cluster, "ctl_on", side_effect=on), \
+                mock.patch.object(self.cluster, "leader_node", return_value=self.c1):
+            with self.assertRaisesRegex(InstallError, r"on the raft leader failed \(1\):\nError: unknown pool"):
+                self.cluster.ctl(self.cfg, "autoscaler enable")
+            self.assertEqual(self.cluster.ctl(self.cfg, "autoscaler status", check=False)
+                             .returncode, 1)
+        self.assertEqual(self.calls, [self.c1, self.c1])

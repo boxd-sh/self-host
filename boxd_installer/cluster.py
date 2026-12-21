@@ -247,9 +247,30 @@ def ctl_on(cfg, node, command: str, check: bool = True, quiet: bool = False,
     return _ssh(cfg, node, f"sudo boxd-ctl {command}", capture=True, check=check, quiet=quiet, **kw)
 
 def ctl(cfg, command: str, check: bool = True, quiet: bool = False, input: str | None = None):
-    """Run boxd-ctl on ONE control node (parallel connections trip its rate limit)."""
+    """Run boxd-ctl on ONE control node (parallel connections trip its rate limit).
+    The autoscaler's verbs answer only on the raft leader, so they go there."""
+    if command.split(None, 1)[:1] == ["autoscaler"]:
+        return ctl_leader(cfg, command, check=check, quiet=quiet, input=input)
     return ctl_on(cfg, cfg.nodes_with("control")[0], command, check=check, quiet=quiet,
                   input=input)
+
+NOT_THE_LEADER = "not the leader"
+
+def ctl_leader(cfg, command: str, check: bool = True, quiet: bool = False,
+               input: str | None = None):
+    """`boxd-ctl <command>` on the raft leader. Leadership can move between
+    finding the leader and the call (a control restart), so a "not the leader"
+    answer looks again, a few times."""
+    for _ in range(3):
+        res = ctl_on(cfg, leader_node(cfg), command, check=False, quiet=quiet, input=input)
+        if res.returncode == 0 or NOT_THE_LEADER not in (res.stderr or "") + (res.stdout or ""):
+            break
+        time.sleep(5)
+    if check and res.returncode != 0:
+        detail = ((res.stderr or "") + (res.stdout or "")).strip()[-2000:]
+        raise InstallError(f"`boxd-ctl {command}` on the raft leader failed ({res.returncode}):"
+                           f"\n{detail}")
+    return res
 
 def acme_eab_spent(cfg) -> bool:
     """True when the running boxd-control can't register its ACME account

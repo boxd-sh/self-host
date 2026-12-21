@@ -55,6 +55,10 @@
           Wants=network-online.target boxd-control.service
           [Service]
           Environment=RUST_LOG=info NO_COLOR=1
+          # Credentials come from the instance role only. The AWS SDK reads
+          # these empty files instead of ~/.aws, which the service user can't
+          # read (a warning at each start).
+          Environment=AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
           ExecStart=/usr/local/bin/boxd-autoscaler --config {{ boxd_config_dir }}/autoscaler.toml
           User={{ boxd_user }}
           Group={{ boxd_group }}
