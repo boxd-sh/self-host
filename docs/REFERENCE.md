@@ -1901,8 +1901,8 @@ worker_subnets = [
 ]
 ```
 
-Each CIDR sits inside `vpc_cidr`, overlaps no other subnet and is a /26 or
-larger; they route out through the cluster's NAT gateway. In your own VPC,
+Each CIDR sits inside `vpc_cidr`, overlaps no other subnet and is a /28 or
+larger (a pool worker takes one address); they route out through the cluster's NAT gateway. In your own VPC,
 give subnets you made instead: `worker_subnet_ids = ["subnet-…", "subnet-…"]`
 (each with a route to 0.0.0.0/0, which `apply` checks). With an S3 Express
 storage bucket, workers in other zones reach it across zones (`validate`

@@ -206,7 +206,7 @@ class Validation(unittest.TestCase):
                           "outside vpc_cidr"),
                          ({"availability_zone": "us-east-1b", "cidr": "10.70.1.0/25"},
                           "overlaps another subnet"),
-                         ({"availability_zone": "us-east-1b", "cidr": "10.70.16.0/28"},
+                         ({"availability_zone": "us-east-1b", "cidr": "10.70.16.0/29"},
                           "too small"),
                          ({"availability_zone": "us-east-1b", "cidr": "10.70.16.0/20", "x": 1},
                           "unknown key")):
@@ -217,6 +217,9 @@ class Validation(unittest.TestCase):
         plain["aws"]["worker_subnets"] = [{"availability_zone": "us-east-1b",
                                            "cidr": "10.70.16.0/20"}]
         self.assertIn("worker_subnets is for [[worker_pools]]", errors(plain))
+        tiny = pool_doc()
+        tiny["aws"]["worker_subnets"] = [{"availability_zone": "us-east-1b", "cidr": "10.70.16.0/28"}]
+        self.assertEqual(errors(tiny), "")
 
 
 # ---- the spec, its hashes, SSM ---------------------------------------------------------
@@ -1096,7 +1099,9 @@ class Ansible(unittest.TestCase):
         self.assertIn("when: not (boxd_image_build | bool)", handlers)
         unit = open(os.path.join(ROOT, "ansible", "roles", "boxd-common", "templates",
                                  "boxd.service.j2")).read()
-        self.assertIn("EnvironmentFile=-/etc/boxd/worker.env", unit)
+        self.assertIn("{% if boxd_image_build | default(false) | bool %}\n# A [[worker_pools]] "
+                      "worker's environment, written at its first boot (its spec's worker.env).\n"
+                      "EnvironmentFile=-/etc/boxd/worker.env\n{% endif %}", unit)
 
     def test_the_image_play(self):
         try:

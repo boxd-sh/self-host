@@ -449,8 +449,8 @@ def _validate_worker_subnets(doc: dict, errs: list[str]) -> None:
             errs.append(f"{where}.cidr {net} is outside vpc_cidr {vpc}")
         elif any(net.overlaps(t) for t in taken):
             errs.append(f"{where}.cidr {net} overlaps another subnet of the VPC")
-        elif net.prefixlen > 26:
-            errs.append(f"{where}.cidr {net} is too small for a pool (a /26 or larger)")
+        elif net.prefixlen > 28:
+            errs.append(f"{where}.cidr {net} is too small: AWS subnets are /28 or larger")
         taken.append(net)
 
 def worker_subnets(aws: dict) -> list[dict]:
