@@ -167,6 +167,7 @@ data_disk_gb = 500                       # required on workers: VM disks live he
 #   max_nodes    = 10
 # More availability zones for it, under [aws]:
 #   worker_subnets = [{ availability_zone = "us-east-1b", cidr = "10.70.16.0/20" }]
+# (launch = false on one: no new workers there, before you remove it)
 
 # Machine sizes your users can pick. Without this table: 1 vCPU · 4 GiB,
 # 2 · 8 and 4 · 16. The list REPLACES the defaults (sizes left out are

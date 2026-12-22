@@ -159,8 +159,20 @@ def instances(cfg, pool: str | None = None,
                           "ip": i.get("PrivateIpAddress", ""), "pool": tags.get("boxd:pool", ""),
                           "launch_id": tags.get("boxd:launch-id", ""),
                           "image": i.get("ImageId", ""),
+                          "zone": (i.get("Placement") or {}).get("AvailabilityZone", ""),
                           "launched": i.get("LaunchTime", "")})
     return sorted(found, key=lambda x: x["launched"])
+
+
+def in_zones(cfg, zones, names: bool = True) -> list[dict]:
+    """The pool instances in these zones (the pool has one subnet per zone),
+    each with the worker it runs as ("" while it has none, or unknown; names
+    False doesn't ask the control node)."""
+    found = [i for i in instances(cfg) if i["zone"] in zones]
+    rows = control_rows(cfg, "SELECT provider_id, worker_id FROM enrolled_workers "
+                             "WHERE provider_id != ''") if found and names else []
+    names = {r["provider_id"]: r["worker_id"] or "" for r in rows or []}
+    return [{**i, "worker": names.get(i["id"], "")} for i in found]
 
 
 def terminate_all(cfg, yes: bool) -> int:

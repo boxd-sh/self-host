@@ -1908,6 +1908,35 @@ give subnets you made instead: `worker_subnet_ids = ["subnet-…", "subnet-…"]
 storage bucket, workers in other zones reach it across zones (`validate`
 warns).
 
+To take a zone out again, or to change its CIDR, empty its subnet first: AWS
+doesn't delete a subnet that has an instance in it, so `apply` refuses, before
+it changes anything, while a pool worker runs there.
+
+1. Set `launch = false` on the entry and `apply`. The subnet stays, and no new
+   worker starts in it:
+
+   ```toml
+   worker_subnets = [
+       { availability_zone = "us-east-1b", cidr = "10.70.16.0/20" },
+       { availability_zone = "us-east-1c", cidr = "10.70.32.0/20", launch = false },
+   ]
+   ```
+
+2. Drain each worker in it (`apply` ends with their names). Its machines move
+   to the other workers, which need room for them; then it is retired and its
+   instance terminated, and the pool launches another elsewhere if it is short:
+
+   ```sh
+   ./boxd-install ctl -- autoscaler drain worker-1026
+   ```
+
+3. When `./boxd-install ctl -- autoscaler status` no longer lists them, remove
+   the entry (or change its CIDR and drop `launch = false`) and `apply`.
+
+In your own VPC, `apply` never deletes a subnet: remove its id from
+`worker_subnet_ids`, `apply`, and drain the workers in it. `autoscaler drain`
+needs a release that has it (`boxd-ctl autoscaler --help` lists it).
+
 #### What apply does
 
 The first `apply` with a pool builds the pool's worker image: it launches a
@@ -1967,7 +1996,8 @@ finds it for you):
 boxd-ctl autoscaler status         # the pool's spec, its workers, pause and breaker state
 boxd-ctl autoscaler pause          # no launches, drains or retirements; resume undoes it
 boxd-ctl autoscaler disable        # off until enable (the next apply enables it again)
-boxd-ctl autoscaler cancel-drain   # keep the worker being drained
+boxd-ctl autoscaler drain <worker>         # move its machines off, then retire and terminate it
+boxd-ctl autoscaler cancel-drain <worker>  # keep the worker being drained
 boxd-ctl autoscaler reset-circuit  # after a breaker stopped it (status says which, and why)
 ```
 

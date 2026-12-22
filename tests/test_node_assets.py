@@ -1,9 +1,11 @@
 """The node's own copy of the assets bundle (ansible.node_assets_vars and
 boxd-common's boxd-assets-unpack.py). Run: python3 -m unittest discover -s tests"""
 import _isolation  # noqa: F401  (first: the tests never read the real customer defaults)
+import glob
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -66,6 +68,39 @@ class Unpack(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("checksum mismatch on kernel/k.deb", res.stderr)
             self.assertFalse(os.path.exists(os.path.join(root, SHA, ".verified")))
+
+class RepeatApply(unittest.TestCase):
+    """An apply with nothing new changes no file, so no service restarts."""
+
+    def tasks(self):
+        """(file, name, text) of every task in the roles."""
+        for path in glob.glob(os.path.join(ROOT, "ansible", "roles", "*", "tasks", "*.yml")):
+            with open(path) as fh:
+                for block in re.split(r"(?m)^ *- name: ", fh.read())[1:]:
+                    name, _, text = block.partition("\n")
+                    yield os.path.relpath(path, ROOT), name.strip('"'), text
+
+    def test_a_kept_mode_is_never_set_again(self):
+        """`mode: preserve` plus a `file` task on the same path: each undoes the
+        other's mode, and both report a change on every apply."""
+        kept, set_by_file = {}, set()
+        for path, name, text in self.tasks():
+            target = re.search(r'(?m)^ *(?:dest|path): "?([^"\n]+)"?$', text)
+            if not target:
+                continue
+            if re.search(r"(?m)^ *mode: preserve$", text):
+                kept[target[1]] = f"{path}: {name}"
+            elif re.search(r"(?m)^ *file:$", text) and re.search(r"(?m)^ *mode: ", text):
+                set_by_file.add(target[1])
+        self.assertTrue(kept)
+        self.assertEqual({t: where for t, where in kept.items() if t in set_by_file}, {})
+
+    def test_binaries_from_the_bundle_have_a_fixed_mode(self):
+        """The bundle's modes come from the build machine's umask."""
+        loose = [f"{path}: {name}" for path, name, text in self.tasks()
+                 if "boxd_copy:" in text and re.search(r'dest: "?/usr/local/bin/', text)
+                 and 'mode: "0755"' not in text]
+        self.assertEqual(loose, [])
 
 if __name__ == "__main__":
     unittest.main()

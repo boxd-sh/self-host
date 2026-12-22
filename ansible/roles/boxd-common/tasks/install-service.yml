@@ -9,19 +9,17 @@
     - "/var/lib/boxd/{{ boxd_role_name }}"
     - "/var/lib/boxd/{{ boxd_role_name }}/raft"
 
+# The mode is set here, not kept from the bundle and changed by a later task:
+# with two tasks setting it, both report a change on every apply, and the
+# service restarts each time.
 - name: "Copy {{ boxd_binary }} binary"
   boxd_copy:
     src: "{{ boxd_release_dir }}/{{ boxd_binary }}"
     dest: "/usr/local/bin/{{ boxd_binary }}"
-    mode: preserve
-  notify: restart boxd service
-
-- name: "Set {{ boxd_binary }} permissions"
-  file:
-    path: "/usr/local/bin/{{ boxd_binary }}"
-    mode: "0755"
     owner: root
     group: root
+    mode: "0755"
+  notify: restart boxd service
 
 # The rendered file with this node's NIC in place of the placeholder
 # (render.IFACE_PLACEHOLDER, boxd-common's boxd_node_interface). A lookup's

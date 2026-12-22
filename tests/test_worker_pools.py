@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 from boxd_installer import apply, aws_pool, ami, config, render, tf, worker_pools
+from boxd_installer.clouds import aws
 from boxd_installer.state import ENROLL_NAME, State
 from boxd_installer.util import InstallError
 
@@ -209,7 +210,9 @@ class Validation(unittest.TestCase):
                          ({"availability_zone": "us-east-1b", "cidr": "10.70.16.0/29"},
                           "too small"),
                          ({"availability_zone": "us-east-1b", "cidr": "10.70.16.0/20", "x": 1},
-                          "unknown key")):
+                          "unknown key"),
+                         ({"availability_zone": "us-east-1b", "cidr": "10.70.16.0/20",
+                           "launch": "no"}, ".launch must be true or false")):
             d = pool_doc()
             d["aws"]["worker_subnets"] = [bad]
             self.assertIn(why, errors(d), bad)
@@ -919,6 +922,107 @@ class PoolRemoved(unittest.TestCase):
             apply.check_pool_removed(cfg)
 
 
+class LeaveWorkerSubnets(unittest.TestCase):
+    """Removing (or moving) an [aws] worker_subnets entry: refused while a pool
+    worker runs in the subnet, and the autoscaler paused while it goes."""
+    B = {"availability_zone": "us-east-1b", "cidr": "10.70.16.0/20"}
+    C = {"availability_zone": "us-east-1c", "cidr": "10.70.32.0/20"}
+    HAVE = {"us-east-1b": "10.70.16.0/20", "us-east-1c": "10.70.32.0/20"}
+    IN_A = {"id": "i-a", "zone": "us-east-1a"}
+    IN_C = {"id": "i-c", "zone": "us-east-1c"}
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="leave-subnets-")
+        self.addCleanup(shutil.rmtree, self.d)
+        self.st = State(self.d)
+
+    def cfg(self, *subnets):
+        doc = pool_doc()
+        doc["aws"]["worker_subnets"] = list(subnets)
+        return config.Config(doc)
+
+    def leave(self, cfg, *listings, status="Paused:           no\n"):
+        """Each listing: what EC2 shows at that look. Returns the ctl calls and
+        the error, if any."""
+        ctl, err = [], None
+        def fake_ctl(cfg, c, **kw):
+            ctl.append(c)
+            return mock.Mock(stdout=status)
+        with mock.patch.object(apply.cluster, "ctl", side_effect=fake_ctl), \
+                mock.patch.object(apply.tf, "worker_subnets", return_value=dict(self.HAVE)), \
+                mock.patch.object(apply.time, "sleep") as self.sleep, \
+                mock.patch.object(aws_pool, "instances", side_effect=list(listings)), \
+                mock.patch.object(aws_pool, "control_rows", return_value=[
+                    {"provider_id": "i-c", "worker_id": "worker-1026"}]):
+            try:
+                apply.leave_worker_subnets(cfg, self.st)
+            except InstallError as e:
+                err = str(e)
+        return ctl, err
+
+    def test_the_subnets_terraform_would_delete_or_replace(self):
+        leaving = lambda *s: aws.worker_subnets_leaving(self.cfg(*s).cloud, self.HAVE)
+        self.assertEqual(leaving(self.B, self.C), {})
+        self.assertEqual(leaving(self.B, self.C | {"launch": False}), {})
+        self.assertEqual(leaving(self.B), {"us-east-1c": "10.70.32.0/20"})
+        self.assertEqual(leaving(self.B, self.C | {"cidr": "10.70.48.0/20"}),
+                         {"us-east-1c": "10.70.32.0/20"})
+        self.assertEqual(leaving(), self.HAVE)
+
+    def test_nothing_to_do_when_no_subnet_goes(self):
+        self.assertEqual(self.leave(self.cfg(self.B, self.C)), ([], None))
+
+    def test_refused_with_the_way_out_and_nothing_paused(self):
+        ctl, err = self.leave(self.cfg(self.B), [self.IN_A, self.IN_C])
+        self.assertEqual(ctl, [])
+        self.assertIn("worker-1026 (i-c)", err)
+        self.assertNotIn("i-a", err)
+        self.assertIn('{ availability_zone = "us-east-1c", cidr = "10.70.32.0/20", '
+                      'launch = false }', err)
+        self.assertIn("./boxd-install ctl -- autoscaler drain worker-1026", err)
+        self.assertNotIn(apply.AUTOSCALER_PAUSED, self.st.data)
+
+    def test_an_empty_subnet_goes_with_the_autoscaler_paused(self):
+        ctl, err = self.leave(self.cfg(self.B), [self.IN_A], [self.IN_A])
+        self.assertEqual((ctl, err), (["autoscaler status", "autoscaler pause"], None))
+        self.sleep.assert_called_once_with(apply.PAUSE_SETTLE_SECS)
+        self.assertTrue(State(self.d).data[apply.AUTOSCALER_PAUSED])
+
+    def test_a_launch_under_way_at_the_pause_refuses_and_resumes(self):
+        ctl, err = self.leave(self.cfg(self.B), [], [self.IN_C])
+        self.assertEqual(ctl[-1], "autoscaler resume")
+        self.assertIn("i-c", err)
+        self.assertNotIn(apply.AUTOSCALER_PAUSED, State(self.d).data)
+
+    def test_an_operators_pause_is_left_to_them(self):
+        ctl, err = self.leave(self.cfg(self.B), [], status="Paused:           yes\n")
+        self.assertEqual((ctl, err), (["autoscaler status"], None))
+        self.assertNotIn(apply.AUTOSCALER_PAUSED, self.st.data)
+
+    def test_reads_the_subnets_from_terraform_s_state(self):
+        raw = {"resources": [
+            {"mode": "managed", "type": "aws_subnet", "name": "worker", "instances": [
+                {"index_key": "us-east-1c", "attributes": {"cidr_block": "10.70.32.0/20"}}]},
+            {"mode": "managed", "type": "aws_subnet", "name": "private", "instances": [
+                {"index_key": 0, "attributes": {"cidr_block": "10.70.1.0/24"}}]}]}
+        self.assertEqual(tf.state_worker_subnets(raw), {"us-east-1c": "10.70.32.0/20"})
+        self.assertEqual(tf.state_worker_subnets({}), {})
+
+    def test_comes_before_the_pause_for_an_upgrade_and_before_terraform(self):
+        self.st.worker_pools()["general"] = {"release": "older"}
+        with mock.patch.object(apply.tf, "init") as init, \
+                mock.patch.object(apply, "leave_worker_subnets",
+                                  side_effect=InstallError("in use")) as leave, \
+                mock.patch.object(apply, "pause_for_upgrade") as pause, \
+                mock.patch.object(apply, "_plan_instances") as plan:
+            with self.assertRaisesRegex(InstallError, "in use"):
+                apply._infrastructure(self.cfg(self.B), mock.Mock(out_dir=self.d), self.st, [], "a")
+        init.assert_called_once()
+        leave.assert_called_once()
+        pause.assert_not_called()
+        plan.assert_not_called()
+
+
 class PausedStatus(unittest.TestCase):
     def test_reads_boxd_ctl_status(self):
         self.assertTrue(apply.autoscaler_paused("Dynamic workers:  on\nPaused:           yes\n"))
@@ -1059,8 +1163,8 @@ class AmiPrune(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
 class Finish(RenderBase):
-    def finish(self, rec=None, running=()):
-        r = self.renderer()
+    def finish(self, rec=None, running=(), doc=None):
+        r = self.renderer(doc)
         if rec is not None:
             self.state.worker_pools()["general"] = dict(rec)
         ctl = []
@@ -1125,6 +1229,18 @@ class Finish(RenderBase):
         self.assertIn("boxd-ctl autoscaler roll general", notes[0])
         notes, _, _, _ = self.finish(rec={"infra_spec_hash": "0" * 16}, running=[])
         self.assertEqual(notes, [])
+
+    def test_names_the_workers_in_a_subnet_with_launch_off(self):
+        running = [{"id": "i-1", "zone": "us-east-1b"}, {"id": "i-2", "zone": "us-east-1a"}]
+        rows = [{"provider_id": "i-1", "worker_id": "worker-1026"}]
+        doc = pool_doc()
+        doc["aws"]["worker_subnets"] = [{"availability_zone": "us-east-1b",
+                                         "cidr": "10.70.16.0/20", "launch": False}]
+        with mock.patch.object(aws_pool, "control_rows", return_value=rows):
+            notes, _, _, _ = self.finish(running=running, doc=doc)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("still in a worker subnet with launch = false: worker-1026 (i-1).", notes[0])
+        self.assertIn("autoscaler drain", notes[0])
 
     def test_the_spec_is_stable(self):
         _, _, p1, _ = self.finish()
