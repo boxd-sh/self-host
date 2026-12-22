@@ -177,11 +177,12 @@ def in_zones(cfg, zones, names: bool = True) -> list[dict]:
 
 def terminate_all(cfg, yes: bool) -> int:
     """Terminate every instance the autoscaler launched for this cluster, and
-    wait. The autoscaler is paused first, so it doesn't launch more; machines
-    on them are lost unless they were moved off."""
+    wait. The autoscaler is paused first, with no instance there too, so it
+    doesn't launch more; machines on them are lost unless they were moved off."""
     from . import cluster
+    from .apply import PAUSE_SETTLE_SECS
     found = instances(cfg)
-    if not found:
+    if not found and not yes:
         log("worker pools: no pool instances")
         return 0
     for i in found:
@@ -192,9 +193,14 @@ def terminate_all(cfg, yes: bool) -> int:
     try:
         cluster.ctl(cfg, "autoscaler pause", quiet=True)
     except InstallError as e:
-        log(f"worker pools: couldn't pause the autoscaler ({e}); terminating anyway")
+        log(f"worker pools: couldn't pause the autoscaler ({e}); going on without")
+    else:
+        time.sleep(PAUSE_SETTLE_SECS)
     # Again, now that it's paused: one it launched since the list above goes too.
     ids = sorted({i["id"] for i in found} | {i["id"] for i in instances(cfg)})
+    if not ids:
+        log("worker pools: no pool instances")
+        return 0
     for k in range(0, len(ids), 50):
         _aws(cfg, "ec2", "terminate-instances", "--instance-ids", *ids[k:k + 50])
     _aws(cfg, "ec2", "wait", "instance-terminated", "--instance-ids", *ids)

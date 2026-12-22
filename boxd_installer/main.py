@@ -176,8 +176,10 @@ def _destroy_pools(cfg, state) -> None:
     aws_pool.delete_all_specs(cfg)
     aws_pool.delete_payloads(cfg)
     ami.delete_all(cfg)
-    if state.data.pop("worker_pools", None) is not None:
-        state.save()
+    # Records of this cluster's pool; the next one starts without them.
+    state.data.pop("worker_pools", None)
+    state.data.pop(apply.AUTOSCALER_PAUSED, None)
+    state.save()
 
 def cmd_aws(args) -> int:
     """`./boxd-install aws build-ami`: build the [[worker_pools]] pool's worker
