@@ -175,6 +175,10 @@ def in_zones(cfg, zones, names: bool = True) -> list[dict]:
     return [{**i, "worker": names.get(i["id"], "")} for i in found]
 
 
+def _row(i: dict) -> str:
+    return f"{i['id']}  {i['state']:<9} {i['ip']:<15} pool {i['pool']} launch {i['launch_id']}"
+
+
 def terminate_all(cfg, yes: bool) -> int:
     """Terminate every instance the autoscaler launched for this cluster, and
     wait. The autoscaler is paused first, with no instance there too, so it
@@ -185,9 +189,9 @@ def terminate_all(cfg, yes: bool) -> int:
     if not found and not yes:
         log("worker pools: no pool instances")
         return 0
-    for i in found:
-        print(f"  {i['id']}  {i['state']:<9} {i['ip']:<15} pool {i['pool']} launch {i['launch_id']}")
     if not yes:
+        for i in found:
+            log(f"  {_row(i)}")
         raise InstallError(f"{len(found)} pool instance(s) above would be terminated, with any "
                            "machine still on them: run again with --yes")
     try:
@@ -195,12 +199,17 @@ def terminate_all(cfg, yes: bool) -> int:
     except InstallError as e:
         log(f"worker pools: couldn't pause the autoscaler ({e}); going on without")
     else:
+        log(f"worker pools: autoscaler paused; looking again in {PAUSE_SETTLE_SECS} s for a "
+            "worker it was already launching")
         time.sleep(PAUSE_SETTLE_SECS)
-    # Again, now that it's paused: one it launched since the list above goes too.
-    ids = sorted({i["id"] for i in found} | {i["id"] for i in instances(cfg)})
+    # Again, now that it's paused: one it launched since the first look goes too.
+    left = {i["id"]: i for i in found + instances(cfg)}
+    ids = sorted(left)
     if not ids:
         log("worker pools: no pool instances")
         return 0
+    for i in ids:
+        log(f"worker pools: terminating {_row(left[i])}")
     for k in range(0, len(ids), 50):
         _aws(cfg, "ec2", "terminate-instances", "--instance-ids", *ids[k:k + 50])
     _aws(cfg, "ec2", "wait", "instance-terminated", "--instance-ids", *ids)

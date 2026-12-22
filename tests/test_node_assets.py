@@ -19,6 +19,10 @@ ROOT = os.path.join(os.path.dirname(__file__), "..")
 UNPACK = os.path.join(ROOT, "ansible", "roles", "boxd-common", "files", "boxd-assets-unpack.py")
 SHA = "a" * 40
 
+def open_text(path):
+    with open(path) as fh:
+        return fh.read()
+
 class NodeAssetsVars(unittest.TestCase):
     def test_hashes_only_for_dirs_boxd_copy_ships(self):
         files = {"bin/boxd-worker": "h1", "kernel/k.deb": "h2", "cli/boxd-linux-amd64": "h3",
@@ -114,6 +118,16 @@ class Reboot(unittest.TestCase):
         at_boot = set(re.findall(r"(?m)^ +d (\{\{ boxd_run_dir \}\}\S*) 0755 "
                                  r"\{\{ boxd_user \}\} \{\{ boxd_group \}\} -$", text))
         self.assertEqual(at_boot, made)
+
+    def test_a_proxys_firewall_rule_comes_back(self):
+        """Nothing on a proxy node saves iptables rules, so each one its tasks
+        add has a service that adds it at boot."""
+        d = os.path.join(ROOT, "ansible", "roles", "boxd-proxy", "tasks")
+        text = "".join(open_text(os.path.join(d, f)) for f in sorted(os.listdir(d)))
+        ports = re.findall(r'(?m)^ +iptables:\n(?: {4,}.*\n)*? +destination_port: "(\d+)"', text)
+        self.assertEqual(ports, ["6081"])
+        for port in ports:
+            self.assertRegex(text, rf"ExecStart=.*--dport {port} -j ACCEPT")
 
 if __name__ == "__main__":
     unittest.main()
