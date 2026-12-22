@@ -1034,6 +1034,7 @@ class Terminate(unittest.TestCase):
     def setUp(self):
         self.cfg = config.Config(pool_doc())
         self.calls = []
+        self.logged = []
 
     def run_it(self, lists, yes, ctl_error=None):
         """The calls in order; `lists`: what each look at EC2 finds."""
@@ -1049,7 +1050,7 @@ class Terminate(unittest.TestCase):
                 mock.patch.object(aws_pool, "_aws",
                                   side_effect=lambda cfg, *a, **kw: self.calls.append(a)), \
                 mock.patch("boxd_installer.cluster.ctl", side_effect=ctl), \
-                mock.patch.object(aws_pool, "log"), mock.patch("builtins.print"):
+                mock.patch.object(aws_pool, "log", side_effect=self.logged.append):
             return aws_pool.terminate_all(self.cfg, yes=yes)
 
     @staticmethod
@@ -1061,6 +1062,7 @@ class Terminate(unittest.TestCase):
         with self.assertRaisesRegex(InstallError, "run again with --yes"):
             self.run_it([[self.inst(1)]], yes=False)
         self.assertEqual(self.calls, [])
+        self.assertIn("i-001", self.logged[0])
 
     def test_pauses_then_terminates_what_it_finds_after_too(self):
         first = [self.inst(n) for n in range(60)]
@@ -1082,6 +1084,9 @@ class Terminate(unittest.TestCase):
         self.assertEqual([c[:2] for c in self.calls],
                          [("ctl", "autoscaler pause"), ("sleep", apply.PAUSE_SETTLE_SECS),
                           ("ec2", "terminate-instances"), ("ec2", "wait")])
+        self.assertIn("autoscaler paused", self.logged[0])
+        self.assertIn("terminating i-001", self.logged[1])
+        self.assertIn("1 instance(s) terminated", self.logged[2])
 
     def test_controls_that_dont_answer_dont_stop_it(self):
         n = self.run_it([[self.inst(1)], [self.inst(1)]], yes=True, ctl_error=InstallError("gone"))

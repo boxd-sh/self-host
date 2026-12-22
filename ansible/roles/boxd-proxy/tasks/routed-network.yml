@@ -15,6 +15,32 @@
     jump: ACCEPT
     state: present
 
+# The same rule at every boot: nothing on a proxy node saves the iptables
+# rules (a worker has iptables-persistent). After the services that load a
+# firewall of the node's own, which would drop it again.
+- name: Install the Geneve firewall rule's service
+  copy:
+    content: |
+      [Unit]
+      Description=boxd: allow Geneve from the private network
+      After=netfilter-persistent.service nftables.service ufw.service
+      Before=boxd-proxy.service
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/bin/sh -c 'r="INPUT -i {{ vrack_interface }} -p udp --dport 6081 -j ACCEPT"; iptables -w -C $$r 2>/dev/null || iptables -w -A $$r'
+      [Install]
+      WantedBy=multi-user.target
+    dest: /etc/systemd/system/boxd-geneve-allow.service
+    mode: "0644"
+
+- name: Enable the Geneve firewall rule's service
+  systemd:
+    name: boxd-geneve-allow
+    enabled: true
+    state: started
+    daemon_reload: true
+
 - name: Stop the bridge-mode VXLAN unit
   systemd:
     name: boxd-vxlan
