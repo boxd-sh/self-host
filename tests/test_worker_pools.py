@@ -1035,13 +1035,20 @@ class Terminate(unittest.TestCase):
         self.cfg = config.Config(pool_doc())
         self.calls = []
 
-    def run_it(self, lists, yes):
+    def run_it(self, lists, yes, ctl_error=None):
+        """The calls in order; `lists`: what each look at EC2 finds."""
         listed = iter(lists)
+
+        def ctl(cfg, c, **kw):
+            self.calls.append(("ctl", c))
+            if ctl_error:
+                raise ctl_error
         with mock.patch.object(aws_pool, "instances", side_effect=lambda cfg: next(listed)), \
+                mock.patch.object(aws_pool.time, "sleep",
+                                  side_effect=lambda s: self.calls.append(("sleep", s))), \
                 mock.patch.object(aws_pool, "_aws",
                                   side_effect=lambda cfg, *a, **kw: self.calls.append(a)), \
-                mock.patch("boxd_installer.cluster.ctl",
-                           side_effect=lambda cfg, c, **kw: self.calls.append(("ctl", c))), \
+                mock.patch("boxd_installer.cluster.ctl", side_effect=ctl), \
                 mock.patch.object(aws_pool, "log"), mock.patch("builtins.print"):
             return aws_pool.terminate_all(self.cfg, yes=yes)
 
@@ -1064,8 +1071,25 @@ class Terminate(unittest.TestCase):
         self.assertEqual([len(b) - 3 for b in batches], [50, 11])
         self.assertEqual(self.calls[-1][:2], ("ec2", "wait"))
 
-    def test_nothing_to_do(self):
-        self.assertEqual(self.run_it([[]], yes=True), 0)
+    def test_an_empty_pool_is_paused_too(self):
+        """Its autoscaler could launch while terraform deletes the network."""
+        self.assertEqual(self.run_it([[], []], yes=True), 0)
+        self.assertEqual(self.calls, [("ctl", "autoscaler pause"),
+                                      ("sleep", apply.PAUSE_SETTLE_SECS)])
+
+    def test_a_launch_already_begun_at_the_pause_goes_too(self):
+        self.assertEqual(self.run_it([[], [self.inst(1)]], yes=True), 1)
+        self.assertEqual([c[:2] for c in self.calls],
+                         [("ctl", "autoscaler pause"), ("sleep", apply.PAUSE_SETTLE_SECS),
+                          ("ec2", "terminate-instances"), ("ec2", "wait")])
+
+    def test_controls_that_dont_answer_dont_stop_it(self):
+        n = self.run_it([[self.inst(1)], [self.inst(1)]], yes=True, ctl_error=InstallError("gone"))
+        self.assertEqual(n, 1)
+        self.assertNotIn("sleep", [c[0] for c in self.calls])
+
+    def test_only_looking_pauses_nothing(self):
+        self.assertEqual(self.run_it([[]], yes=False), 0)
         self.assertEqual(self.calls, [])
 
 
@@ -1087,6 +1111,7 @@ class Destroy(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d)
         st = State(d)
         st.worker_pools()["general"] = {"ami": "ami-1"}
+        st.data[apply.AUTOSCALER_PAUSED] = True    # an apply that stopped half-way
         order = []
         with mock.patch.object(aws_pool, "terminate_all",
                                side_effect=lambda cfg, yes: order.append(("terminate", yes))), \
@@ -1098,6 +1123,7 @@ class Destroy(unittest.TestCase):
             main._destroy_pools(config.Config(pool_doc()), st)
         self.assertEqual(order, [("terminate", True), "specs", "payloads", "images"])
         self.assertNotIn("worker_pools", State(d).data)
+        self.assertNotIn(apply.AUTOSCALER_PAUSED, State(d).data)
 
 
 class AmiPrune(unittest.TestCase):

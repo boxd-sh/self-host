@@ -167,6 +167,7 @@ def _destroy_pools(cfg, state) -> None:
     subnets, security group and roles while they run), the specs in SSM,
     the worker payloads in the state bucket and the cluster's worker images."""
     from . import ami, aws_pool
+    from . import apply as apply_mod
     cluster.set_keys_dir(state.keys_dir)
     try:
         cluster.set_tf_outputs(tf.cached_outputs(state))
@@ -176,8 +177,10 @@ def _destroy_pools(cfg, state) -> None:
     aws_pool.delete_all_specs(cfg)
     aws_pool.delete_payloads(cfg)
     ami.delete_all(cfg)
-    if state.data.pop("worker_pools", None) is not None:
-        state.save()
+    # Records of this cluster's pool; the next one starts without them.
+    state.data.pop("worker_pools", None)
+    state.data.pop(apply_mod.AUTOSCALER_PAUSED, None)
+    state.save()
 
 def cmd_aws(args) -> int:
     """`./boxd-install aws build-ami`: build the [[worker_pools]] pool's worker
