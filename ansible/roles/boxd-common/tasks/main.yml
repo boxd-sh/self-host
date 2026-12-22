@@ -80,6 +80,20 @@
     - "{{ boxd_run_dir }}/vms"
     - "{{ boxd_log_dir }}"
 
+# /run is empty after every boot, and the services run as the boxd user, who
+# can't create a directory in it: without this, a control node that rebooted
+# never bound its socket and restarted forever. Made at boot, before any
+# service, since every role on the node shares it.
+- name: Make the runtime directories at every boot
+  copy:
+    dest: /etc/tmpfiles.d/boxd-run.conf
+    content: |
+      d {{ boxd_run_dir }} 0755 {{ boxd_user }} {{ boxd_group }} -
+      d {{ boxd_run_dir }}/vms 0755 {{ boxd_user }} {{ boxd_group }} -
+    owner: root
+    group: root
+    mode: "0644"
+
 - name: Create state directories on root disk (workers only)
   file:
     path: "{{ item }}"
