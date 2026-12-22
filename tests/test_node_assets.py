@@ -102,5 +102,18 @@ class RepeatApply(unittest.TestCase):
                  and 'mode: "0755"' not in text]
         self.assertEqual(loose, [])
 
+class Reboot(unittest.TestCase):
+    def test_runtime_directories_come_back(self):
+        """/run is empty after a boot, and boxd-control can't create its socket's
+        directory: every /run directory the roles make is in a tmpfiles.d file too."""
+        with open(os.path.join(ROOT, "ansible", "roles", "boxd-common", "tasks", "main.yml")) as fh:
+            text = fh.read()
+        made = set(re.findall(r'(?m)^ +- "(\{\{ boxd_run_dir \}\}[^"]*)"$', text))
+        self.assertIn("{{ boxd_run_dir }}", made)
+        self.assertIn("dest: /etc/tmpfiles.d/boxd-run.conf", text)
+        at_boot = set(re.findall(r"(?m)^ +d (\{\{ boxd_run_dir \}\}\S*) 0755 "
+                                 r"\{\{ boxd_user \}\} \{\{ boxd_group \}\} -$", text))
+        self.assertEqual(at_boot, made)
+
 if __name__ == "__main__":
     unittest.main()
