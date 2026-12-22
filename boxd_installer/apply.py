@@ -674,9 +674,7 @@ def leave_worker_subnets(cfg, state) -> None:
     time.sleep(PAUSE_SETTLE_SECS)
     if why := leaving_subnets_error(cfg, leaving):
         # Nothing has changed yet, and a drain needs the autoscaler running.
-        cluster.ctl(cfg, "autoscaler resume")
-        state.data.pop(AUTOSCALER_PAUSED, None)
-        state.save()
+        resume_autoscaler(cfg, state)
         raise InstallError(why)
 
 def pause_autoscaler(cfg, state) -> bool:
@@ -691,7 +689,17 @@ def pause_autoscaler(cfg, state) -> bool:
     cluster.ctl(cfg, "autoscaler pause")
     state.data[AUTOSCALER_PAUSED] = True
     state.save()
+    log("worker pools: autoscaler paused for this apply")
     return True
+
+def resume_autoscaler(cfg, state) -> None:
+    """End apply's own pause, if there is one."""
+    if not state.data.get(AUTOSCALER_PAUSED):
+        return
+    cluster.ctl(cfg, "autoscaler resume")
+    state.data.pop(AUTOSCALER_PAUSED)
+    state.save()
+    log("worker pools: autoscaler resumed")
 
 def pause_for_upgrade(cfg, state, p: dict) -> bool:
     """Whether the pool's workers are due this release in place (it is new
@@ -749,9 +757,7 @@ def finish_pools(cfg, state, r, tf_out: dict, assets_root: str) -> list[str]:
                 + worker_pools.set_spec_args(p, bhash, ihash, lt["launch_template_version"]))
     cluster.ctl(cfg, "autoscaler enable")
     rec = state.worker_pools().setdefault(p["name"], {})
-    if state.data.pop(AUTOSCALER_PAUSED, None):
-        cluster.ctl(cfg, "autoscaler resume")
-        state.save()
+    resume_autoscaler(cfg, state)
     aws_pool.prune_specs(cfg, {bhash}, aws_pool.hashes_in_use(cfg))
     # Old worker images: housekeeping, so a failure only warns (the next apply tries again).
     try:
@@ -768,9 +774,9 @@ def finish_pools(cfg, state, r, tf_out: dict, assets_root: str) -> list[str]:
     closed = {s["availability_zone"] for s in clouds.CLOUDS["aws"].worker_subnets(cfg.cloud)
               if not s["launch"]}
     if left := aws_pool.in_zones(cfg, closed) if closed else []:
-        notes.append(f"Worker pool {p['name']}: {', '.join(map(_who, left))} still run in a "
-                     "worker subnet with launch = false. To empty it, machines moving off "
-                     "first: boxd-ctl autoscaler drain <worker>")
+        notes.append(f"Worker pool {p['name']}: still in a worker subnet with "
+                     f"launch = false: {', '.join(map(_who, left))}. To empty it, machines "
+                     "moving off first: boxd-ctl autoscaler drain <worker>")
     rec.update({"bootstrap_hash": bhash, "infra_spec_hash": ihash,
                 "release": cfg.assets_version,
                 "launch_template_version": str(lt["launch_template_version"])})

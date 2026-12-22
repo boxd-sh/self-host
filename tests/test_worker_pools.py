@@ -1239,7 +1239,7 @@ class Finish(RenderBase):
         with mock.patch.object(aws_pool, "control_rows", return_value=rows):
             notes, _, _, _ = self.finish(running=running, doc=doc)
         self.assertEqual(len(notes), 1)
-        self.assertIn("worker-1026 (i-1) still run", notes[0])
+        self.assertIn("still in a worker subnet with launch = false: worker-1026 (i-1).", notes[0])
         self.assertIn("autoscaler drain", notes[0])
 
     def test_the_spec_is_stable(self):
