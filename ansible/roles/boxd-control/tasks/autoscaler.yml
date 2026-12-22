@@ -25,15 +25,10 @@
       boxd_copy:
         src: "{{ boxd_release_dir }}/boxd-autoscaler"
         dest: /usr/local/bin/boxd-autoscaler
-        mode: preserve
-      register: boxd_autoscaler_copied
-
-    - name: Set boxd-autoscaler permissions
-      file:
-        path: /usr/local/bin/boxd-autoscaler
-        mode: "0755"
         owner: root
         group: root
+        mode: "0755"
+      register: boxd_autoscaler_copied
 
     - name: Copy autoscaler.toml
       copy:

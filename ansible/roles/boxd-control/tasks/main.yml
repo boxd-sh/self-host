@@ -122,14 +122,9 @@
   boxd_copy:
     src: "{{ boxd_release_dir }}/boxd-ctl"
     dest: /usr/local/bin/boxd-ctl
-    mode: preserve
-
-- name: Set boxd-ctl permissions
-  file:
-    path: /usr/local/bin/boxd-ctl
-    mode: "0755"
     owner: root
     group: root
+    mode: "0755"
 
 - name: Grant the operator account boxd-ctl access (boxd group)
   user:

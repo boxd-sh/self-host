@@ -469,17 +469,11 @@
   boxd_copy:
     src: "{{ boxd_release_dir }}/boxd-relay"
     dest: /usr/local/bin/boxd-relay
-    mode: preserve
-  when: boxd_private_service_bounds | length > 0 or boxd_image_build | bool
-  notify: restart boxd-relay
-
-- name: Set boxd-relay permissions
-  file:
-    path: /usr/local/bin/boxd-relay
-    mode: "0755"
     owner: root
     group: root
+    mode: "0755"
   when: boxd_private_service_bounds | length > 0 or boxd_image_build | bool
+  notify: restart boxd-relay
 
 - name: Install the boxd-relay unit
   copy:
@@ -620,16 +614,11 @@
 - name: Copy boxd-vmm
   boxd_copy:
     src: "{{ boxd_release_dir }}/boxd-vmm"
-    dest: "/usr/local/bin/boxd-vmm"
-    mode: preserve
-  notify: restart boxd service
-
-- name: Set boxd-vmm permissions
-  file:
-    path: /usr/local/bin/boxd-vmm
-    mode: "0755"
+    dest: /usr/local/bin/boxd-vmm
     owner: root
     group: root
+    mode: "0755"
+  notify: restart boxd service
 
 - name: Set CAP_SYS_ADMIN + CAP_SYS_PTRACE on boxd-vmm
   command: setcap "cap_sys_admin,cap_sys_ptrace+ep" /usr/local/bin/boxd-vmm
@@ -639,28 +628,18 @@
   boxd_copy:
     src: "{{ boxd_release_dir }}/boxd-vmm-pool"
     dest: /usr/local/bin/boxd-vmm-pool
-    mode: preserve
-  notify: restart boxd service
-
-- name: Set boxd-vmm-pool permissions
-  file:
-    path: /usr/local/bin/boxd-vmm-pool
-    mode: "0755"
     owner: root
     group: root
+    mode: "0755"
+  notify: restart boxd service
 
 - name: Copy boxd-vmexec
   boxd_copy:
     src: "{{ boxd_release_dir }}/boxd-vmexec"
     dest: /usr/local/bin/boxd-vmexec
-    mode: preserve
-
-- name: Set boxd-vmexec permissions
-  file:
-    path: /usr/local/bin/boxd-vmexec
-    mode: "0755"
     owner: root
     group: root
+    mode: "0755"
 
 - name: Copy boxd-takeoff
   boxd_copy:
