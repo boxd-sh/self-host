@@ -377,6 +377,8 @@ def plan(cfg, args) -> int:
                 # plan opens no connection to the nodes: instance ids only.
                 if why := leaving_subnets_error(cfg, leaving, names=False):
                     log(f"warning: apply will refuse this: {why}")
+            if worker_pools.pool(cfg) is not None and cfg.cloud_name == "gcp":
+                log(gcp_pool_plan_note(cfg, state))
             control = {n.name for n in cfg.nodes_with("control")}
             if replaced := [n for n in
                             control_carry.replaced_nodes(control_carry.plan_json(cfg, path))
@@ -391,6 +393,24 @@ def plan(cfg, args) -> int:
     finally:
         shutil.rmtree(args.state_dir, ignore_errors=True)
     return 0
+
+def gcp_pool_plan_note(cfg, state) -> str:
+    """What apply does for a GCP pool outside terraform, which terraform's plan
+    can't show. Without the assets bundle a plan can't tell whether the image
+    must be built again, so it says what the last apply recorded."""
+    p = worker_pools.pool(cfg)
+    rec = state.worker_pools().get(p["name"], {})
+    if not rec.get("image"):
+        image = f"builds the worker image {cfg.name}-worker-<hash> on a builder instance"
+    else:
+        image = (f"keeps the worker image {rec['image']}, or builds another if the "
+                 "release, the host kernel or os_image_generation changed")
+    template = (f"an instance template {cfg.name}-{p['name']}-<hash> (now "
+                f"{rec['template']}, kept unless its inputs change)" if rec.get("template")
+                else f"the instance template {cfg.name}-{p['name']}-<hash>")
+    return (f"note: after terraform, apply {image}; makes {template}; writes the worker "
+            f"spec to the secret boxd-{cfg.name}-spec-<hash>; and gives the pool "
+            f"{p['name']!r} to the autoscaler (set-spec)")
 
 def _check_oidc(cfg, state) -> None:
     """The render would refuse a half-configured [oidc] only after terraform."""

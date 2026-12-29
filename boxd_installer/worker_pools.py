@@ -518,8 +518,9 @@ def warnings(cfg) -> list[str]:
                    "bucket across zones (slower, and charged per GB)")
     if cfg.cloud_name == "gcp" and not autoscaler_key_file(cfg.doc):
         out.append("[[worker_pools]] on GCP without [gcp] autoscaler_key_file: terraform "
-                   "attaches the autoscaler's service account to the control nodes, which stops "
-                   "and starts them all at once the first time (Compute Engine changes an "
+                   "attaches the autoscaler's service account to the control nodes. On a new "
+                   "cluster they are made with it; on one whose control nodes already run, "
+                   "it stops and starts them all at once (Compute Engine changes an "
                    "instance's account only while it is stopped)")
     mem = memory_gib(p["machine_type"])
     if mem and not cfg.nodes_with("worker"):

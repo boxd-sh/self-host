@@ -378,6 +378,18 @@ class FirstApply(unittest.TestCase):
         with mock.patch.object(gcp_pool, "run", side_effect=AssertionError("gcloud called")):
             self.assertFalse(apply.pause_for_upgrade(cfg, st, worker_pools.pool(cfg)))
 
+    def test_plan_says_what_apply_does_outside_terraform(self):
+        cfg = config.Config(gcp_doc())
+        st = State(tempfile.mkdtemp(prefix="gcp-plan-"))
+        note = apply.gcp_pool_plan_note(cfg, st)
+        self.assertIn("builds the worker image boxd-gcp-demo-worker-<hash>", note)
+        self.assertIn("boxd-boxd-gcp-demo-spec-<hash>", note)
+        with mock.patch.object(st, "worker_pools", return_value={
+                "general": {"image": "boxd-gcp-demo-worker-abc", "template": "t-1"}}):
+            note = apply.gcp_pool_plan_note(cfg, st)
+        self.assertIn("keeps the worker image boxd-gcp-demo-worker-abc", note)
+        self.assertIn("(now t-1, kept unless its inputs change)", note)
+
     def test_warns_about_the_controls_restart(self):
         self.assertTrue(any("stops and starts them all at once" in w
                             for w in worker_pools.warnings(config.Config(gcp_doc()))))
