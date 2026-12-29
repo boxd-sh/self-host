@@ -238,11 +238,15 @@ def prune(cfg, keep: str, in_use: set[str]) -> int:
 
 def delete_all(cfg) -> None:
     """destroy: the cluster's worker images, and a builder left behind."""
-    for img in _images(cfg):
+    res = _gcloud(cfg, "compute", "images", "list", "--no-standard-images",
+                  f"--filter=labels.boxd-cluster={cfg.name} AND labels.boxd-role={ROLE_LABEL}",
+                  check=False)
+    for img in (_json(res) or []) if res.returncode == 0 else []:
         _gcloud(cfg, "compute", "images", "delete", img["name"], check=False, fmt="")
-    left = _json(_gcloud(cfg, "compute", "instances", "list",
-                         f"--filter=labels.boxd-cluster={cfg.name} AND "
-                         f"labels.boxd-role={BUILDER_ROLE}")) or []
+    res = _gcloud(cfg, "compute", "instances", "list",
+                  f"--filter=labels.boxd-cluster={cfg.name} AND labels.boxd-role={BUILDER_ROLE}",
+                  check=False)
+    left = (_json(res) or []) if res.returncode == 0 else []
     for i in left:
         _gcloud(cfg, "compute", "instances", "delete", i["name"],
                 f"--zone={i['zone'].rsplit('/', 1)[-1]}", check=False, fmt="")

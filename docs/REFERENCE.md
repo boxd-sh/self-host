@@ -2065,8 +2065,10 @@ workers still in it, to drain.
 **The autoscaler's account.** Without `autoscaler_key_file`, terraform makes
 a service account `<cluster>-scaler` and attaches it to the control nodes.
 Compute Engine attaches one only to a stopped instance, so that apply stops
-and starts each control node once (with a single control, the cluster is down
-for that minute). To avoid it, make the account and a key yourself and name
+and starts the control nodes, **all at once**: the cluster is down for that
+minute or two, and so are a control node's other roles (proxy, dns). Adding
+or removing the pool, or switching to or from a key file, does the same. To
+avoid it, make the account and a key yourself and name
 the key file (relative to `cluster.toml`); terraform then gives that account
 the grants instead and changes nothing on the controls, and the key goes to
 each control as `/etc/boxd/autoscaler-gcp.json`. Either way the account may:

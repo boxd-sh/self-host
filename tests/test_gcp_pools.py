@@ -56,7 +56,9 @@ class Validation(unittest.TestCase):
                   "n2-standard-6"):
             self.assertIn("is not an N2 predefined size", validate(gcp_doc({"machine_type": t})),
                           t)
-        for t in ("n2-highmem-16", "n2-highcpu-128", "n2-standard-8"):
+        self.assertIn("is not an N2 predefined size",
+                      validate(gcp_doc({"machine_type": "n2-highcpu-128"})))
+        for t in ("n2-highmem-16", "n2-highcpu-96", "n2-standard-128", "n2-standard-8"):
             self.assertEqual(validate(gcp_doc({"machine_type": t})), "", t)
 
     def test_no_local_ssd_or_ami(self):
@@ -346,7 +348,13 @@ class Instances(unittest.TestCase):
     def test_terminate_all_deletes_by_zone(self):
         cfg = config.Config(gcp_doc())
         g = Gcloud({"compute instances list": (self.LISTING, 0)})
-        with mock.patch.object(gcp_pool, "run", g), mock.patch.object(gcp_pool, "log"), \
+        real = g.__call__
+
+        def gcloud(cmd, **kw):
+            if cmd[1:4] == ["compute", "instances", "delete"]:
+                g.answers["compute instances list"] = ("[]", 0)
+            return real(cmd, **kw)
+        with mock.patch.object(gcp_pool, "run", gcloud), mock.patch.object(gcp_pool, "log"), \
                 mock.patch.object(apply.cluster, "ctl"), mock.patch.object(gcp_pool.time, "sleep"):
             self.assertEqual(gcp_pool.terminate_all(cfg, yes=True), 3)
         deletes = [c for c in g.calls if c[1:4] == ["compute", "instances", "delete"]]
@@ -361,6 +369,20 @@ class Instances(unittest.TestCase):
         with mock.patch.object(gcp_pool, "run", g), mock.patch.object(gcp_pool, "log"):
             with self.assertRaises(InstallError):
                 gcp_pool.terminate_all(cfg, yes=False)
+
+
+class FirstApply(unittest.TestCase):
+    def test_no_gcloud_before_terraform_on_a_new_pool(self):
+        cfg = config.Config(gcp_doc())
+        st = State(tempfile.mkdtemp(prefix="gcp-first-"))
+        with mock.patch.object(gcp_pool, "run", side_effect=AssertionError("gcloud called")):
+            self.assertFalse(apply.pause_for_upgrade(cfg, st, worker_pools.pool(cfg)))
+
+    def test_warns_about_the_controls_restart(self):
+        self.assertTrue(any("stops and starts them all at once" in w
+                            for w in worker_pools.warnings(config.Config(gcp_doc()))))
+        self.assertFalse(any("stops and starts" in w for w in worker_pools.warnings(
+            config.Config(gcp_doc(autoscaler_key_file="k.json")))))
 
 
 class Upgrade(unittest.TestCase):
@@ -445,6 +467,7 @@ class BootScripts(unittest.TestCase):
                      "/dev/disk/by-id/google-boxd-data", "-d 169.254.169.254 -j DROP"):
             self.assertIn(want, s)
         self.assertNotIn("boxd-aws", s)
+        self.assertIn('hostnamectl set-hostname "$NAME"', s)
 
     def test_helper_compiles(self):
         subprocess.run(["python3", "-I", "-m", "py_compile", os.path.join(IMAGE, "boxd-gcp")],

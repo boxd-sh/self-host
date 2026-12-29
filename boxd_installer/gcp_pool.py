@@ -45,7 +45,8 @@ SECRET_MAX = 65536
 # "pending", "running", ...). REPAIRING runs, impaired (the autoscaler retires it).
 STATES = {"PROVISIONING": "pending", "STAGING": "pending", "RUNNING": "running",
           "REPAIRING": "running", "STOPPING": "stopping", "SUSPENDING": "stopping",
-          "PENDING_STOP": "stopping", "TERMINATED": "stopped", "SUSPENDED": "stopped"}
+          "PENDING_STOP": "stopping", "DEPROVISIONING": "stopping",
+          "TERMINATED": "stopped", "SUSPENDED": "stopped"}
 
 # The parts that read control's state are the same on every cloud.
 control_rows = aws_pool.control_rows
@@ -117,9 +118,20 @@ def publish_spec(cfg, bhash: str, values: dict[str, str]) -> int:
         log(f"worker pools: spec {bhash} already in Secret Manager")
         return 0
     if have is None:
-        _gcloud(cfg, "secrets", "create", sid, "--replication-policy=user-managed",
-                f"--locations={cfg.cloud['region']}",
-                f"--labels=boxd-cluster={cfg.name},boxd-bootstrap-hash={bhash}")
+        # Secret Manager may have been turned on by this apply's terraform a
+        # minute ago: a few tries. One that exists already (a listing that
+        # failed for another reason) is fine.
+        for attempt in range(4):
+            res = _gcloud(cfg, "secrets", "create", sid, "--replication-policy=user-managed",
+                          f"--locations={cfg.cloud['region']}",
+                          f"--labels=boxd-cluster={cfg.name},boxd-bootstrap-hash={bhash}",
+                          check=False)
+            if res.returncode == 0 or "already exists" in (res.stderr or "").lower():
+                break
+            if attempt == 3:
+                raise InstallError(f"worker pools: can't create secret {sid}: "
+                                   f"{(res.stderr or '').strip()[-300:]}")
+            time.sleep(20)
     fd, path = tempfile.mkstemp(prefix="boxd-spec-")
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -132,8 +144,14 @@ def publish_spec(cfg, bhash: str, values: dict[str, str]) -> int:
 
 
 def _secrets(cfg) -> list[dict]:
-    return _json(_gcloud(cfg, "secrets", "list",
-                         f"--filter=labels.boxd-cluster={cfg.name}")) or []
+    """The cluster's secrets; none when they can't be listed (Secret Manager
+    never turned on: a destroy after a failed first apply)."""
+    res = _gcloud(cfg, "secrets", "list", f"--filter=labels.boxd-cluster={cfg.name}",
+                  check=False)
+    if res.returncode != 0:
+        log(f"worker pools: can't list the cluster's secrets: {(res.stderr or '').strip()[-200:]}")
+        return []
+    return _json(res) or []
 
 
 def spec_hashes(cfg) -> set[str]:
@@ -344,10 +362,17 @@ def terminate_all(cfg, yes: bool) -> int:
     for iid, i in sorted(left.items()):
         log(f"worker pools: deleting {_row(i)}")
         by_zone.setdefault(i["zone"], []).append(i["name"])
+    # One the autoscaler is deleting itself fails here (resourceNotReady): look again after.
     for zone, names in by_zone.items():
         for k in range(0, len(names), 50):
             _gcloud(cfg, "compute", "instances", "delete", *names[k:k + 50], f"--zone={zone}",
-                    fmt="", quiet=False)
+                    fmt="", quiet=False, check=False)
+    deadline = time.time() + 600
+    while (still := instances(cfg)) and time.time() < deadline:
+        time.sleep(15)
+    if still:
+        raise InstallError(f"worker pools: {len(still)} pool instance(s) still there after the "
+                           f"delete: {', '.join(i['id'] for i in still[:5])}")
     log(f"worker pools: {len(left)} instance(s) deleted")
     return len(left)
 

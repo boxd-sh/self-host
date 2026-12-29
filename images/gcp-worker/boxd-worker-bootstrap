@@ -161,8 +161,11 @@ fi
 
 # ---- enrollment (first boot) ------------------------------------------------------------
 if [ ! -e "$STATE/enrolled" ]; then
-  # The hostname stays the instance's name (boxd-<cluster>-<hex>, unique), as
-  # Compute Engine sets it.
+  # The instance's name (boxd-<cluster>-<hex>, unique): the image keeps the
+  # builder's otherwise (cloud-init's preserve_hostname).
+  hostnamectl set-hostname "$NAME"
+  sed -i "/^127\.0\.1\.1\s/d" /etc/hosts
+  echo "127.0.1.1 $NAME" >>/etc/hosts
 
   args=()
   for c in $(spec controls); do args+=(--control "$c"); done

@@ -97,7 +97,8 @@ GIB_PER_VCPU = {"m8i": 4, "c8i": 2, "r8i": 8}
 # platform, so every worker of the pool is the same CPU in every zone (an
 # unpinned N2 may land on Cascade Lake). Nested virtualization on Compute
 # Engine is Intel-only. Predefined sizes only, no custom types.
-GCP_POOL_TYPE_RE = re.compile(r"(n2-(?:standard|highmem|highcpu))-(2|4|8|16|32|48|64|80|96|128)")
+GCP_POOL_TYPE_RE = re.compile(r"(n2-(?:standard|highmem))-(2|4|8|16|32|48|64|80|96|128)"
+                              r"|(n2-highcpu)-(2|4|8|16|32|48|64|80|96)")
 GCP_GIB_PER_VCPU = {"n2-standard": 4, "n2-highmem": 8, "n2-highcpu": 1}
 GCP_MIN_CPU_PLATFORM = {"n2": "Intel Ice Lake"}
 # GCE label values and resource names: at most 63 characters. A template is
@@ -136,8 +137,9 @@ def _num(v) -> bool:
 
 
 def family(machine_type: str) -> str | None:
-    m = POOL_TYPE_RE.fullmatch(machine_type or "") or \
-        GCP_POOL_TYPE_RE.fullmatch(machine_type or "")
+    if m := GCP_POOL_TYPE_RE.fullmatch(machine_type or ""):
+        return m.group(1) or m.group(3)
+    m = POOL_TYPE_RE.fullmatch(machine_type or "")
     return m.group(1) if m else None
 
 
@@ -145,7 +147,7 @@ def memory_gib(machine_type: str) -> int | None:
     """The RAM of a pool machine type, from its family and size."""
     from . import license
     if m := GCP_POOL_TYPE_RE.fullmatch(machine_type or ""):
-        return int(m.group(2)) * GCP_GIB_PER_VCPU[m.group(1)]
+        return int(m.group(2) or m.group(4)) * GCP_GIB_PER_VCPU[m.group(1) or m.group(3)]
     fam = family(machine_type)
     vcpus = license.vcpus("aws", machine_type)
     if fam is None or vcpus is None:
@@ -514,6 +516,11 @@ def warnings(cfg) -> list[str]:
         out.append('[aws] storage_bucket_type = "express" with worker_subnets in other '
                    "availability zones: the pool's workers there reach the one-zone storage "
                    "bucket across zones (slower, and charged per GB)")
+    if cfg.cloud_name == "gcp" and not autoscaler_key_file(cfg.doc):
+        out.append("[[worker_pools]] on GCP without [gcp] autoscaler_key_file: terraform "
+                   "attaches the autoscaler's service account to the control nodes, which stops "
+                   "and starts them all at once the first time (Compute Engine changes an "
+                   "instance's account only while it is stopped)")
     mem = memory_gib(p["machine_type"])
     if mem and not cfg.nodes_with("worker"):
         usable = mem * (1 - p["headroom_margin_pct"] / 100)

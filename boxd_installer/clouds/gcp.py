@@ -78,7 +78,7 @@ def autoscaler_member(cfg) -> str:
         raise InstallError(f"[gcp].autoscaler_key_file {name}: not a readable service account "
                            f"key ({e})") from None
     email = key.get("client_email") if isinstance(key, dict) else None
-    if key.get("type") != "service_account" or not email:
+    if not email or key.get("type") != "service_account":
         raise InstallError(f"[gcp].autoscaler_key_file {name} is not a service account key "
                            "(JSON with type = service_account and client_email)")
     return f"serviceAccount:{email}"

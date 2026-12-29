@@ -101,9 +101,12 @@ def _infrastructure(cfg, args, state, removals, assets_root: str) -> dict:
         # starts on the old release meanwhile and misses the in-place upgrade.
         pause_for_upgrade(cfg, state, pool)
         state.ensure_enroll_pki()
-        ami, warns = ami_mod.resolve(cfg, state, pool, assets_root)
-        for warning in warns:
-            log(f"warning: {warning}")
+        # On GCP the image is resolved after terraform, which may first have to
+        # turn the Compute API on in a new project.
+        if cfg.cloud_name == "aws":
+            ami, warns = ami_mod.resolve(cfg, state, pool, assets_root)
+            for warning in warns:
+                log(f"warning: {warning}")
     # metal: the hosts exist, so there is nothing to plan or replace.
     if clouds.provisions(cfg):
         path = _plan_instances(cfg, state, args.out_dir)
@@ -116,7 +119,7 @@ def _infrastructure(cfg, args, state, removals, assets_root: str) -> dict:
     cluster.set_tf_outputs(tf_out)
     if pool is not None and cfg.cloud_name == "gcp":
         from . import gce_image, gcp_pool
-        image = ami or gce_image.ensure(cfg, state, pool, tf_out, assets_root, args.out_dir)
+        image = gce_image.ensure(cfg, state, pool, tf_out, assets_root, args.out_dir)
         gcp_pool.ensure_template(cfg, state, pool, image, tf_out)
     elif pool is not None and ami is None:
         from . import ami as ami_mod
@@ -732,6 +735,11 @@ def pause_for_upgrade(cfg, state, p: dict) -> bool:
     backend = worker_pools.backend(cfg)
     rec = state.worker_pools().get(p["name"], {})
     if rec.get("release") == cfg.assets_version and not bundle_changes(state, cfg):
+        return False
+    # A GCP pool that never finished an apply has no instances, and its project
+    # may not have the Compute API on yet (terraform turns it on).
+    if cfg.cloud_name == "gcp" and not rec.get("release") and not state.data.get(
+            AUTOSCALER_PAUSED):
         return False
     if not state.data.get(AUTOSCALER_PAUSED):
         if not backend.instances(cfg, p["name"], states="pending,running"):
