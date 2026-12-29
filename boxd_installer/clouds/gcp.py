@@ -43,6 +43,11 @@ def validate(doc: dict, errs: list[str]) -> None:
     for k in ("bucket_access", "auto_snapshot_archive"):
         if k in doc["gcp"]:
             errs.append(f"[gcp].{k} is not supported (AWS-only)")
+    for n in doc.get("nodes", []):
+        if isinstance(n, dict) and "min_cpu_platform" in n and not (
+                isinstance(n["min_cpu_platform"], str) and n["min_cpu_platform"]):
+            errs.append(f"{n.get('name', '[[nodes]]')}: min_cpu_platform must be a CPU platform "
+                        'name, e.g. "Intel Ice Lake"')
     name = doc["cluster"]["name"]
     accounts = [s for s, on in (("-backups", doc["gcp"].get("auto_backups", True)),
                                 ("-storage", _auto_storage(doc))) if on]
@@ -56,8 +61,41 @@ def validate(doc: dict, errs: list[str]) -> None:
             errs.append(f"the storage bucket name {bucket} is {len(bucket)} chars, over GCS's "
                         f"{BUCKET_NAME_MAX}: shorten [cluster].name")
 
+def autoscaler_member(cfg) -> str:
+    """The IAM member the autoscaler calls Compute Engine as when [gcp]
+    autoscaler_key_file names a key: its service account (client_email). ""
+    without one: terraform makes the account and attaches it to the controls."""
+    from .. import worker_pools
+    name = worker_pools.autoscaler_key_file(cfg.doc)
+    if not name:
+        return ""
+    import json
+    path = os.path.join(cfg.base_dir, name)
+    try:
+        with open(path) as fh:
+            key = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise InstallError(f"[gcp].autoscaler_key_file {name}: not a readable service account "
+                           f"key ({e})") from None
+    email = key.get("client_email") if isinstance(key, dict) else None
+    if key.get("type") != "service_account" or not email:
+        raise InstallError(f"[gcp].autoscaler_key_file {name} is not a service account key "
+                           "(JSON with type = service_account and client_email)")
+    return f"serviceAccount:{email}"
+
+
 def tfvars(cfg, state, nodes: list[dict]) -> dict:
+    from .. import worker_pools
+    by_name = {n.name: n for n in cfg.nodes}
+    for n in nodes:
+        # [[nodes]] min_cpu_platform: e.g. "Intel Ice Lake", so that a static N2
+        # worker is the same CPU as the pool's.
+        n["min_cpu_platform"] = by_name[n["name"]].raw.get("min_cpu_platform")
+    pools = bool(worker_pools.declared(cfg.doc))
     return {
+        "worker_pools_on": pools,
+        "autoscaler_member": autoscaler_member(cfg) if pools else "",
+        "state_bucket": cfg.cloud["state_bucket"],
         "project": cfg.cloud["project"],
         "region": cfg.cloud["region"],
         "zone": cfg.cloud["zone"],

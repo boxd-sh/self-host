@@ -8,6 +8,16 @@ locals {
   machine_types = {
     for n in var.nodes : n.name => coalesce(n.machine_type, var.machine_type_defaults[n.primary_role])
   }
+  # The account each node runs as: a worker the storage engine's (its bucket,
+  # and with [[worker_pools]] its spec and release), a control the
+  # autoscaler's when terraform makes one (autoscaling.tf); null: none.
+  node_service_accounts = {
+    for n in var.nodes : n.name => (
+      var.enable_storage_bucket && contains(n.roles, "worker") ? google_service_account.storage[0].email :
+      local.attach_autoscaler && contains(n.roles, "control") ? google_service_account.autoscaler[0].email :
+      null
+    )
+  }
 }
 
 resource "google_project_service" "services" {
@@ -130,10 +140,11 @@ resource "google_compute_disk" "data" {
 resource "google_compute_instance" "node" {
   for_each = local.nodes_by_name
 
-  name         = each.key
-  machine_type = local.machine_types[each.key]
-  zone         = var.zone
-  tags         = each.value.roles
+  name             = each.key
+  machine_type     = local.machine_types[each.key]
+  zone             = var.zone
+  tags             = each.value.roles
+  min_cpu_platform = each.value.min_cpu_platform
 
   boot_disk {
     initialize_params {
@@ -171,14 +182,16 @@ resource "google_compute_instance" "node" {
 
   can_ip_forward = true
 
-  # The storage engine's account, on workers only: their bucket.toml names no
-  # key, so boxd reaches the bucket through the metadata server as this
-  # account (guests can't: the worker drops their traffic to 169.254.169.254).
-  # Attaching it stops a running worker once (allow_stopping_for_update).
+  # The storage engine's account on workers: their bucket.toml names no key,
+  # so boxd reaches the bucket through the metadata server as this account
+  # (guests can't: the worker drops their traffic to 169.254.169.254). With
+  # [[worker_pools]] and no [gcp] autoscaler_key_file, the autoscaler's on the
+  # controls. Attaching one stops a running instance once
+  # (allow_stopping_for_update).
   dynamic "service_account" {
-    for_each = var.enable_storage_bucket && contains(each.value.roles, "worker") ? [1] : []
+    for_each = local.node_service_accounts[each.key] == null ? [] : [1]
     content {
-      email  = google_service_account.storage[0].email
+      email  = local.node_service_accounts[each.key]
       scopes = ["cloud-platform"]
     }
   }

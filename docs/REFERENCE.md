@@ -2023,6 +2023,92 @@ and, since they are most of the pool, its breaker stops it. `boxd-ctl
 autoscaler reset-circuit` accepts the loss: it then retires them one at a time
 and launches the pool's minimum again.
 
+### Worker pools (GCP)
+
+The same pools on Compute Engine: everything in [Worker pools
+(AWS)](#worker-pools-aws) holds (the requirements but `[aws]` and the
+instance types, the autoscaler's settings, upgrades, `roll`, operating the
+pool), with these differences.
+
+- An N2 predefined type (`n2-standard-N`, `n2-highmem-N`, `n2-highcpu-N`),
+  pinned to Intel Ice Lake (`min_cpu_platform`), N2's newest platform, so that
+  every worker of the pool is the same CPU in every zone; an unpinned N2 can
+  land on Cascade Lake. Nested virtualization on Compute Engine is Intel-only.
+  The data disk is a pd-ssd of `data_disk_gb`; local SSD (`data_disk =
+  "instance-store"`) isn't supported on GCP yet, and nor is `ami`.
+- The storage bucket terraform makes (`[gcp] auto_storage_bucket` not false):
+  the pool's workers run as its service account.
+- `[cluster].name` of at most 41 characters (a pool instance is
+  `boxd-<name>-<16 hex>`), and `<name>-<pool name>` of at most 49 (its
+  template is `<name>-<pool>-<12 hex>`).
+- Uniform bucket-level access on `[gcp] state_bucket` (`apply` checks): the
+  pool's workers may read only `<cluster>/releases/` in it.
+
+```toml
+[gcp]
+# … project, region, zone, …
+worker_zones = ["us-east1-b", "us-east1-c", "us-east1-d"]   # default: [zone]
+# autoscaler_key_file = "autoscaler-key.json"               # below
+
+[[worker_pools]]
+name         = "general"
+machine_type = "n2-standard-32"
+data_disk_gb = 500
+```
+
+The autoscaler launches in `worker_zones` in turn and moves to the next when
+one has no capacity for the type (a quota error stops it instead: quota is the
+region's). The cluster's subnet is regional and serves every zone. Taking a
+zone out of `worker_zones` launches nothing more there; `apply` ends with the
+workers still in it, to drain.
+
+**The autoscaler's account.** Without `autoscaler_key_file`, terraform makes
+a service account `<cluster>-scaler` and attaches it to the control nodes.
+Compute Engine attaches one only to a stopped instance, so that apply stops
+and starts each control node once (with a single control, the cluster is down
+for that minute). To avoid it, make the account and a key yourself and name
+the key file (relative to `cluster.toml`); terraform then gives that account
+the grants instead and changes nothing on the controls, and the key goes to
+each control as `/etc/boxd/autoscaler-gcp.json`. Either way the account may:
+
+- read Compute Engine (`roles/compute.viewer`);
+- make and delete instances (`roles/compute.instanceAdmin.v1`) only under the
+  condition that the names are the cluster's: instances and disks
+  `boxd-<cluster>-*`, images `<cluster>-worker-*`, templates `<cluster>-*`
+  and the cluster's subnet;
+- act as the storage engine's account, which the pool's workers run as
+  (`roles/iam.serviceAccountUser` on that account alone).
+
+The workers' account may also read the secrets `boxd-<cluster>-spec-*` and
+the objects under `<cluster>/releases/` in the state bucket, and nothing more
+than before.
+
+**What apply does.** The first apply with a pool builds the worker image on a
+builder instance `<cluster>-worker-image-build` of the pool's type, reached
+over IAP like the nodes, and makes a private image `<cluster>-worker-<hex>` of
+its disk (labels `boxd-cluster`, `boxd-role = worker`, `boxd-image-spec`).
+Then it makes a regional instance template `<cluster>-<pool>-<hex>`, named
+after everything in it (the image, the type, the platform, the disks, the
+subnet, the account, the deploy key), with nested virtualization, IP
+forwarding, no external address and live migration on host maintenance. A
+template can't change: each change makes another, and the old one is deleted
+once the cluster's spec names the new one. The worker's configuration goes to
+Secret Manager as one secret per spec, `boxd-<cluster>-spec-<hash>`. To build
+the image ahead of an apply: `./boxd-install pool build-image`.
+
+**Upgrades** go over ssh: one IAP tunnel to the first control node, and from
+there to each pool worker on the internal network, one at a time. The worker
+fetches the payload from the state bucket itself.
+
+**Destroy** deletes the pool's instances before terraform, and after them the
+secrets, the payloads, the templates and the worker images. `./boxd-install
+pool terminate-instances [--yes]` deletes the instances alone, as on AWS
+(`pool build-image` and `pool terminate-instances` work on AWS too, as the
+`aws` commands do).
+
+Static workers can be pinned to the same platform: `min_cpu_platform = "Intel
+Ice Lake"` on a `[[nodes]]` entry (changing it stops and starts the instance).
+
 ### VM backups
 
 The installer provisions a bucket and S3 credentials for disaster-recovery

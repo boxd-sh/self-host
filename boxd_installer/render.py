@@ -4,6 +4,8 @@ from cluster.toml + allocation + terraform outputs.
 Projection map — which cluster.toml service tables reach which service —
 mirrors how the boxd binaries share one BoxdConfig schema.
 """
+import os
+
 from . import clouds, config, local_ca, private_services, telemetry, toml_emit, windows
 from .config import OIDC_REQUIRED, resolver_addr, rust_trim
 from .util import InstallError, log
@@ -406,8 +408,22 @@ class Renderer:
         p = worker_pools.pool(self.cfg)
         if p is None:
             return None
-        doc = worker_pools.autoscaler_doc(self.cfg, p, self.tf)
+        doc = worker_pools.autoscaler_doc(self.cfg, p, self.tf, self.state)
         return None if doc is None else toml_emit.dumps(doc, header=HEADER)
+
+    def autoscaler_gcp_key(self) -> str | None:
+        """[gcp] autoscaler_key_file's contents, for the controls; None without one."""
+        from . import worker_pools
+        name = worker_pools.autoscaler_key_file(self.cfg.doc) \
+            if self.cfg.cloud_name == "gcp" else None
+        if not name:
+            return None
+        path = os.path.join(self.cfg.base_dir, name)
+        try:
+            with open(path) as fh:
+                return fh.read()
+        except OSError as e:
+            raise InstallError(f"[gcp].autoscaler_key_file {name}: {e.strerror}") from None
 
     def _acme_table(self) -> dict:
         ca = self.cfg.acme_ca
@@ -662,8 +678,11 @@ class Renderer:
             if store and node.has("worker"):
                 out[f"deploy-config/{node.name}/bucket.toml"] = toml_emit.dumps(store, header=HEADER)
         if autoscaler := self.autoscaler_toml():
+            key = self.autoscaler_gcp_key()
             for node in self.cfg.nodes_with("control"):
                 out[f"deploy-config/{node.name}/autoscaler.toml"] = autoscaler
+                if key is not None:
+                    out[f"deploy-config/{node.name}/autoscaler-gcp.json"] = key
         return out
 
     def inventory(self) -> str:
@@ -743,6 +762,9 @@ class Renderer:
         # [[worker_pools]]: the controls run boxd-autoscaler (once terraform has the pool's
         # launch template) and the enrollment listener (its certificate from the keys).
         lines.append(f"boxd_autoscaler: {'true' if self.autoscaler_toml() else 'false'}")
+        lines.append(f"boxd_autoscaler_cloud: {cfg.cloud_name}")
+        lines.append("boxd_autoscaler_gcp_key: "
+                     f"{'true' if self.autoscaler_toml() and self.autoscaler_gcp_key() else 'false'}")
         lines.append(f"boxd_enrollment: {'true' if self.enrollment_table() else 'false'}")
         if self._routed():
             # No VXLAN mesh: boxd_workers (the bridge workers) is empty.
