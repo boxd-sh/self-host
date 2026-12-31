@@ -660,6 +660,31 @@ class Destroy(unittest.TestCase):
                                                        'aws_instance.node["w"]']))
         self.assertIsNone(storage_engine.kept_buckets([]))
 
+    def test_kept_gcp_buckets_keep_the_project_services(self):
+        # GCP: a bucket that holds objects keeps the project services it
+        # depends on in state too (the GCP harness's destroy, 2026-12-31).
+        services = [f'google_project_service.services["{s}.googleapis.com"]'
+                    for s in ("compute", "iam", "iap", "publicca", "storage")]
+        self.assertEqual(storage_engine.kept_buckets(
+            ["google_storage_bucket.storage[0]", *services, "google_storage_bucket.backups[0]"]),
+            ["google_storage_bucket.storage[0]", "google_storage_bucket.backups[0]"])
+        # The services alone, or beside anything else, are a real failure.
+        self.assertIsNone(storage_engine.kept_buckets(services))
+        self.assertIsNone(storage_engine.kept_buckets(
+            ["google_storage_bucket.storage[0]", *services, 'google_compute_instance.node["w"]']))
+
+    def test_every_gcp_project_service_outlives_destroy(self):
+        # kept_buckets leaves these in state; that is only nothing left
+        # behind while their destroy disables no API.
+        import glob, re
+        tf = os.path.join(os.path.dirname(__file__), "..", "terraform", "gcp", "*.tf")
+        blocks = [m.group(0) for f in glob.glob(tf)
+                  for m in re.finditer(r'resource "google_project_service" "[^"]+" \{.*?\n\}',
+                                       open(f).read(), re.S)]
+        self.assertTrue(blocks)
+        for b in blocks:
+            self.assertRegex(b, r"disable_on_destroy\s*=\s*false", b)
+
     def destroy(self, error, left):
         d = tempfile.mkdtemp(prefix="storage-destroy-")
         self.addCleanup(shutil.rmtree, d)

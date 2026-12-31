@@ -332,11 +332,18 @@ def template_storage(cfg) -> str:
 # Resources a failed destroy may leave behind on purpose: buckets with
 # objects in them (force_destroy = false).
 KEPT_BUCKET_TYPES = ("aws_s3_bucket", "aws_s3_directory_bucket", "google_storage_bucket")
+# What a kept bucket keeps in state with it: terraform destroys a resource only
+# after everything that depends on it, and GCP's buckets depend on the project
+# services (depends_on). Their destroy does nothing (disable_on_destroy =
+# false, a test holds every one to it), so leaving them is leaving nothing.
+KEPT_WITH_A_BUCKET_TYPES = ("google_project_service",)
 
 def kept_buckets(state_list: list[str]) -> list[str] | None:
     """The bucket addresses left in terraform state after a failed destroy,
     or None when anything else is left (then the failure is real)."""
     left = [a for a in state_list if a and not a.startswith("data.")]
-    if not left or any(a.split(".")[0] not in KEPT_BUCKET_TYPES for a in left):
+    buckets = [a for a in left if a.split(".")[0] in KEPT_BUCKET_TYPES]
+    if not buckets or any(a.split(".")[0] not in KEPT_BUCKET_TYPES + KEPT_WITH_A_BUCKET_TYPES
+                          for a in left):
         return None
-    return left
+    return buckets
