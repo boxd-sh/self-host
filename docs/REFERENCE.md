@@ -1884,7 +1884,7 @@ clusters:
 | `vanished_report_stale_secs` | 180 | a worker whose instance is gone and that hasn't reported this long is retired |
 | `impaired_timeout_secs` | 300 | so is one whose instance has failed its EC2 status checks this long |
 | `max_vanished_retire_per_tick` | 1 | at most this many such retirements at a time. Losing half the pool or more, all of it, or workers in more than one zone at once stops them altogether, reporting or not (an outage, not a bad host), until `boxd-ctl autoscaler reset-circuit` |
-| `retire_stopped_instances` | false | true: a pool instance stopped from the console is retired too |
+| `retire_stopped_instances` | false | true: a pool instance stopped from the console is retired too, and replaced if the pool needs one. false: its worker takes no machines but keeps its place under `max_nodes` until it is started again (the autoscaler logs a warning when it sees one stopped) |
 | `max_consecutive_launch_failures` | 3 | that many workers in a row from one spec never ready: no more launches of that spec until the next apply changes it, or `boxd-ctl autoscaler reset-circuit` |
 | `snapshot_guard_pct` | 85 | no launch while the control nodes' state snapshot is at this percentage of its limit or more |
 | `az_failure_cooldown_secs` | 600 | a subnet that had no capacity for the type is skipped this long |
