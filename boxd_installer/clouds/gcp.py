@@ -20,7 +20,7 @@ SSH_PATH = "IAP"
 SSH_HINT = "roles/iap.tunnelResourceAccessor"
 # Service account ids are 6-30 chars: <name>-backups and <name>-storage.
 SA_ID_MAX = 30
-# GCS bucket names: <project>-<name>-storage, at most 63 chars.
+# GCS bucket names: <project>-<name>-storage and <project>-<name>-backups, at most 63 chars.
 BUCKET_NAME_MAX = 63
 
 def required(table: dict) -> tuple[str, ...]:
@@ -50,10 +50,11 @@ def validate(doc: dict, errs: list[str]) -> None:
         errs.append(f"[cluster].name must be <= {SA_ID_MAX - len('-backups')} chars on GCP: "
                     f"the service accounts {' and '.join(f'<name>{s}' for s in accounts)} "
                     f"are at most {SA_ID_MAX} chars")
-    if _auto_storage(doc):
-        bucket = f"{doc['gcp'].get('project', '')}-{name}-storage"
-        if len(bucket) > BUCKET_NAME_MAX:
-            errs.append(f"the storage bucket name {bucket} is {len(bucket)} chars, over GCS's "
+    for kind, on in (("storage", _auto_storage(doc)),
+                     ("backups", doc["gcp"].get("auto_backups", True))):
+        bucket = f"{doc['gcp'].get('project', '')}-{name}-{kind}"
+        if on and len(bucket) > BUCKET_NAME_MAX:
+            errs.append(f"the {kind} bucket name {bucket} is {len(bucket)} chars, over GCS's "
                         f"{BUCKET_NAME_MAX}: shorten [cluster].name")
 
 def tfvars(cfg, state, nodes: list[dict]) -> dict:
