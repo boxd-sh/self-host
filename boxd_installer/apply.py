@@ -110,8 +110,11 @@ def _infrastructure(cfg, args, state, removals, assets_root: str) -> dict:
     # metal: the hosts exist, so there is nothing to plan or replace.
     if clouds.provisions(cfg):
         path = _plan_instances(cfg, state, args.out_dir)
+        plan_doc = control_carry.plan_json(cfg, path)
+        if why := control_carry.account_change_warning(plan_doc):
+            log(f"warning: {why}")
         # Before the apply: a replaced control node takes its state with it.
-        control_carry.save(cfg, state, control_carry.plan_json(cfg, path))
+        control_carry.save(cfg, state, plan_doc)
         tf.apply_plan(cfg, path, before=lambda: _checkpoint(cfg, args))
     # The removed nodes' instances are gone now (on metal, out of the config).
     retire_removed(state, removals)
@@ -380,9 +383,10 @@ def plan(cfg, args) -> int:
             if worker_pools.pool(cfg) is not None and cfg.cloud_name == "gcp":
                 log(gcp_pool_plan_note(cfg, state))
             control = {n.name for n in cfg.nodes_with("control")}
-            if replaced := [n for n in
-                            control_carry.replaced_nodes(control_carry.plan_json(cfg, path))
-                            if n in control]:
+            plan_doc = control_carry.plan_json(cfg, path)
+            if why := control_carry.account_change_warning(plan_doc):
+                log(f"warning: {why}")
+            if replaced := [n for n in control_carry.replaced_nodes(plan_doc) if n in control]:
                 log(f"note: this plan replaces control node(s) {', '.join(replaced)}; apply "
                     "carries their state over to the new instances")
         # terraform ends with a `terraform apply "<plan file>"` hint. That file

@@ -95,8 +95,10 @@ POOL_TYPE_RE = re.compile(r"(m8i|c8i|r8i)(d?)\.((?:\d+)?x?large)")
 GIB_PER_VCPU = {"m8i": 4, "c8i": 2, "r8i": 8}
 # On GCP: N2 pinned to Intel Ice Lake (min_cpu_platform), N2's newest
 # platform, so every worker of the pool is the same CPU in every zone (an
-# unpinned N2 may land on Cascade Lake). Nested virtualization on Compute
-# Engine is Intel-only. Predefined sizes only, no custom types.
+# unpinned N2 may land on Cascade Lake). boxd's `intel-n2-gce-v1` covers both,
+# so machines also move between the pool and static N2 workers on either.
+# Nested virtualization on Compute Engine is Intel-only. Predefined sizes
+# only, no custom types.
 GCP_POOL_TYPE_RE = re.compile(r"(n2-(?:standard|highmem))-(2|4|8|16|32|48|64|80|96|128)"
                               r"|(n2-highcpu)-(2|4|8|16|32|48|64|80|96)")
 GCP_GIB_PER_VCPU = {"n2-standard": 4, "n2-highmem": 8, "n2-highcpu": 1}
@@ -516,12 +518,6 @@ def warnings(cfg) -> list[str]:
         out.append('[aws] storage_bucket_type = "express" with worker_subnets in other '
                    "availability zones: the pool's workers there reach the one-zone storage "
                    "bucket across zones (slower, and charged per GB)")
-    if cfg.cloud_name == "gcp" and not autoscaler_key_file(cfg.doc):
-        out.append("[[worker_pools]] on GCP without [gcp] autoscaler_key_file: terraform "
-                   "attaches the autoscaler's service account to the control nodes. On a new "
-                   "cluster they are made with it; on one whose control nodes already run, "
-                   "it stops and starts them all at once (Compute Engine changes an "
-                   "instance's account only while it is stopped)")
     mem = memory_gib(p["machine_type"])
     if mem and not cfg.nodes_with("worker"):
         usable = mem * (1 - p["headroom_margin_pct"] / 100)

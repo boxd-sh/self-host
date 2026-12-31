@@ -390,11 +390,37 @@ class FirstApply(unittest.TestCase):
         self.assertIn("keeps the worker image boxd-gcp-demo-worker-abc", note)
         self.assertIn("(now t-1, kept unless its inputs change)", note)
 
-    def test_warns_about_the_controls_restart(self):
-        self.assertTrue(any("stops and starts them all at once" in w
-                            for w in worker_pools.warnings(config.Config(gcp_doc()))))
-        self.assertFalse(any("stops and starts" in w for w in worker_pools.warnings(
-            config.Config(gcp_doc(autoscaler_key_file="k.json")))))
+    @staticmethod
+    def _node(index, actions, before, after, unknown=None):
+        return {"type": "google_compute_instance", "name": "node", "index": index,
+                "change": {"actions": actions,
+                           "before": {"service_account": before},
+                           "after": {"service_account": after},
+                           "after_unknown": {"service_account": unknown or False}}}
+
+    def test_warns_only_when_the_plan_changes_an_account(self):
+        from boxd_installer import control_carry
+        sa = [{"email": "c-scaler@p.iam.gserviceaccount.com", "scopes": ["cloud-platform"]}]
+        plan = {"resource_changes": [
+            self._node("c-control-1", ["update"], [], sa),
+            self._node("c-control-0", ["update"], [], None, unknown=[{"email": True}]),
+            self._node("c-worker-0", ["update"], sa, sa),
+            self._node("c-worker-1", ["no-op"], [], []),
+            self._node("c-control-2", ["create"], None, sa),
+            {"type": "google_service_account", "name": "node", "index": "x",
+             "change": {"actions": ["update"], "before": {}, "after": {}}},
+        ]}
+        self.assertEqual(control_carry.account_changes(plan), ["c-control-0", "c-control-1"])
+        why = control_carry.account_change_warning(plan)
+        self.assertIn("c-control-0, c-control-1", why)
+        self.assertIn("stops and starts them, all at once", why)
+        # A plan that changes no account (a new cluster, a second apply): nothing.
+        self.assertIsNone(control_carry.account_change_warning(
+            {"resource_changes": plan["resource_changes"][2:]}))
+        self.assertIsNone(control_carry.account_change_warning({}))
+        # Not a validate warning any more: it depends on what the instances have.
+        self.assertFalse(any("stops and starts" in w
+                             for w in worker_pools.warnings(config.Config(gcp_doc()))))
 
 
 class Upgrade(unittest.TestCase):

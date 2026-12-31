@@ -2033,7 +2033,10 @@ pool), with these differences.
 - An N2 predefined type (`n2-standard-N`, `n2-highmem-N`, `n2-highcpu-N`),
   pinned to Intel Ice Lake (`min_cpu_platform`), N2's newest platform, so that
   every worker of the pool is the same CPU in every zone; an unpinned N2 can
-  land on Cascade Lake. Nested virtualization on Compute Engine is Intel-only.
+  land on Cascade Lake. boxd's CPU baseline for N2 (`intel-n2-gce-v1`, in
+  releases that have it) covers Cascade Lake and Ice Lake, so machines move
+  between the pool and static N2 workers of either. Nested virtualization on
+  Compute Engine is Intel-only.
   The data disk is a pd-ssd of `data_disk_gb`; local SSD (`data_disk =
   "instance-store"`) isn't supported on GCP yet, and nor is `ami`.
 - The storage bucket terraform makes (`[gcp] auto_storage_bucket` not false):
