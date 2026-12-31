@@ -146,9 +146,9 @@ sizes = [
   boxd binaries route each machine's traffic over Geneve (UDP 6081) to
   wherever it runs, so a machine keeps its address for life. This is what live
   migration needs (`boxd-ctl vm migrate <vm> --to <worker> --live`), which
-  moves only machines on boxd's storage engine. The installer doesn't set up
-  the storage engine yet, so `validate` warns when routed mode is used
-  without it.
+  moves only machines on boxd's storage engine (`[storage_engine]`, see
+  "Storage engine"), so `validate` warns when routed mode is used without
+  it.
 
 ```toml
 [network]
@@ -174,7 +174,11 @@ pool = "10.120.0.0/16"    # instead of bridge_subnet_base
 - **Switching** an existing cluster between modes is refused while it has
   machines, in either direction. A machine's saved memory (snapshots,
   hibernation, templates) keeps the gateway and address it booted with, and
-  the other mode doesn't route those. Remove the machines first. The switch
+  the other mode doesn't route those. Remove the machines first. `apply`
+  checks this before terraform runs, so a refused switch changes nothing, and
+  `plan` warns when `cluster.toml` asks for another mode than the last apply
+  installed (it opens no connection to the nodes, so it can't count the
+  machines). The switch
   itself retires the bridge and the VXLAN tunnels on workers and proxies, and
   each worker refuses to go on while a machine's tap is still on its bridge.
 

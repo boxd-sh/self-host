@@ -88,6 +88,9 @@ def _infrastructure(cfg, args, state, removals, assets_root: str) -> dict:
     the pool's role) and after it (the launch template gets the image). On
     GCP the image and the instance template are made after terraform, outside
     it (gce_image.py, gcp_pool.ensure_template)."""
+    # Before anything changes: a refused switch must not come after terraform
+    # restarted the workers and built a pool's image.
+    check_network_mode_before_terraform(cfg, state)
     pool = worker_pools.pool(cfg)
     ami = None
     if pool is None and cfg.cloud_name in ("aws", "gcp") and state.data.get("worker_pools"):
@@ -373,6 +376,12 @@ def plan(cfg, args) -> int:
             _plan_gke(cfg, state, args.out_dir, facts)
         else:
             check_private_service_bridges(cfg, state)
+            if (was := network_mode_change(cfg, state)) is not None:
+                last = ("the installer state has no record of the mode the last apply "
+                        "installed" if was == "unrecorded" else f'the last apply installed "{was}"')
+                log(f'warning: [network] mode = "{cfg.network_mode}", and {last}: apply '
+                    "refuses to switch modes while the cluster has machines, before terraform "
+                    "runs (remove them first, or put mode back)")
             path = _plan_instances(cfg, state, args.out_dir)
             if worker_pools.pool(cfg) is not None and cfg.cloud_name == "aws":
                 leaving = clouds.CLOUDS["aws"].worker_subnets_leaving(cfg.cloud,
@@ -896,6 +905,31 @@ def check_network_mode(cfg, state) -> None:
             "mode only changes on a cluster without machines: remove them (`boxd-ctl vm list`), "
             "or put mode back")
     log(f'network: switching {where} to mode = "{want}" (no machines on the cluster)')
+
+def network_mode_change(cfg, state) -> str | None:
+    """The mode the last apply installed, when cluster.toml now asks for
+    another one (None: no change, or a cluster that has never applied). A
+    state from before the installer recorded it counts as a change: only the
+    workers can say then."""
+    if not state.data.get("applied_assets"):
+        return None
+    recorded = state.data.get("network_mode")
+    return None if recorded == cfg.network_mode else (recorded or "unrecorded")
+
+def check_network_mode_before_terraform(cfg, state) -> None:
+    """check_network_mode, ahead of terraform, when the mode looks changed
+    (network_mode_change): the workers' configs and the machine count over
+    ssh. An apply that keeps the mode makes no connection here, and phase 4
+    checks again (a cluster switched by hand). Not cluster.preflight: it
+    waits for every node in cluster.toml, and a node this edit adds has no
+    instance yet; deployed_network_modes leaves out a worker it can't read."""
+    if not clouds.provisions(cfg) or clouds.kubernetes(cfg) \
+            or network_mode_change(cfg, state) is None:
+        return
+    clouds.get(cfg).preflight(cfg)
+    tf.init(cfg)
+    cluster.set_tf_outputs(tf.read_outputs(cfg, state))
+    check_network_mode(cfg, state)
 
 def ensure_egress_ca(cfg, state) -> None:
     """One egress CA for the cluster, in state, before the render ships it to
