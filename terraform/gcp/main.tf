@@ -8,12 +8,14 @@ locals {
   machine_types = {
     for n in var.nodes : n.name => coalesce(n.machine_type, var.machine_type_defaults[n.primary_role])
   }
-  # The account each node runs as: a worker the storage engine's (its bucket,
-  # and with [[worker_pools]] its spec and release), a control the
-  # autoscaler's when terraform makes one (autoscaling.tf); null: none.
+  # The account each node runs as: a worker the storage engine's (its bucket),
+  # unless [gcp] storage_key_file gives the workers a key; a control the
+  # autoscaler's when terraform makes one (autoscaling.tf); null: none. Pool
+  # workers run as the storage account by their template (autoscaling.tf).
+  attach_storage = var.enable_storage_bucket && var.storage_key_member == ""
   node_service_accounts = {
     for n in var.nodes : n.name => (
-      var.enable_storage_bucket && contains(n.roles, "worker") ? google_service_account.storage[0].email :
+      local.attach_storage && contains(n.roles, "worker") ? google_service_account.storage[0].email :
       local.attach_autoscaler && contains(n.roles, "control") ? google_service_account.autoscaler[0].email :
       null
     )
@@ -184,7 +186,8 @@ resource "google_compute_instance" "node" {
 
   # The storage engine's account on workers: their bucket.toml names no key,
   # so boxd reaches the bucket through the metadata server as this account
-  # (guests can't: the worker drops their traffic to 169.254.169.254). With
+  # (guests can't: the worker drops their traffic to 169.254.169.254); with
+  # [gcp] storage_key_file, none (the key is in their bucket.toml). With
   # [[worker_pools]] and no [gcp] autoscaler_key_file, the autoscaler's on the
   # controls. Attaching one stops a running instance once
   # (allow_stopping_for_update).

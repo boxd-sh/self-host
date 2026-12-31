@@ -36,6 +36,13 @@ variable "autoscaler_member" {
   default = ""
 }
 
+# [gcp] storage_key_file's service account ("serviceAccount:<email>"), or "":
+# the static workers run as the storage engine's account (attached).
+variable "storage_key_member" {
+  type    = string
+  default = ""
+}
+
 # [gcp] state_bucket: the pool's workers read their release payload there.
 variable "state_bucket" {
   type    = string

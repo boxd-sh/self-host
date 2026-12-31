@@ -55,18 +55,33 @@ def validate(doc: dict, errs: list[str]) -> None:
         errs.append(f"[cluster].name must be <= {SA_ID_MAX - len('-backups')} chars on GCP: "
                     f"the service accounts {' and '.join(f'<name>{s}' for s in accounts)} "
                     f"are at most {SA_ID_MAX} chars")
+    key = doc["gcp"].get("storage_key_file")
+    if key is not None:
+        if not (isinstance(key, str) and key):
+            errs.append("[gcp].storage_key_file must be the path of a service account key "
+                        "(JSON), relative to cluster.toml")
+        elif not _auto_storage(doc):
+            errs.append("[gcp].storage_key_file is for the bucket terraform makes: it needs "
+                        "[storage_engine] and [gcp] auto_storage_bucket not false")
     if _auto_storage(doc):
         bucket = f"{doc['gcp'].get('project', '')}-{name}-storage"
         if len(bucket) > BUCKET_NAME_MAX:
             errs.append(f"the storage bucket name {bucket} is {len(bucket)} chars, over GCS's "
                         f"{BUCKET_NAME_MAX}: shorten [cluster].name")
 
-def autoscaler_member(cfg) -> str:
-    """The IAM member the autoscaler calls Compute Engine as when [gcp]
-    autoscaler_key_file names a key: its service account (client_email). ""
-    without one: terraform makes the account and attaches it to the controls."""
-    from .. import worker_pools
-    name = worker_pools.autoscaler_key_file(cfg.doc)
+# Where the static workers keep [gcp] storage_key_file (render ships it; their
+# bucket.toml's service_account names it).
+STORAGE_KEY_PATH = "/etc/boxd/storage-gcp.json"
+
+def storage_key_file(doc: dict) -> str | None:
+    """[gcp] storage_key_file: a service account key the static workers reach
+    the storage engine's bucket with, instead of the storage account terraform
+    attaches to them (attaching one stops every running worker once)."""
+    return doc.get("gcp", {}).get("storage_key_file")
+
+def _key_member(cfg, key_name: str, name: str | None) -> str:
+    """The IAM member of the service account key file [gcp].<key_name> names
+    (its client_email); "" without one."""
     if not name:
         return ""
     import json
@@ -75,13 +90,25 @@ def autoscaler_member(cfg) -> str:
         with open(path) as fh:
             key = json.load(fh)
     except (OSError, ValueError) as e:
-        raise InstallError(f"[gcp].autoscaler_key_file {name}: not a readable service account "
+        raise InstallError(f"[gcp].{key_name} {name}: not a readable service account "
                            f"key ({e})") from None
     email = key.get("client_email") if isinstance(key, dict) else None
     if not email or key.get("type") != "service_account":
-        raise InstallError(f"[gcp].autoscaler_key_file {name} is not a service account key "
+        raise InstallError(f"[gcp].{key_name} {name} is not a service account key "
                            "(JSON with type = service_account and client_email)")
     return f"serviceAccount:{email}"
+
+def autoscaler_member(cfg) -> str:
+    """The IAM member the autoscaler calls Compute Engine as when [gcp]
+    autoscaler_key_file names a key: its service account (client_email). ""
+    without one: terraform makes the account and attaches it to the controls."""
+    from .. import worker_pools
+    return _key_member(cfg, "autoscaler_key_file", worker_pools.autoscaler_key_file(cfg.doc))
+
+def storage_key_member(cfg) -> str:
+    """The IAM member the static workers reach the storage bucket as when
+    [gcp] storage_key_file names a key; "" without one (the attached account)."""
+    return _key_member(cfg, "storage_key_file", storage_key_file(cfg.doc))
 
 
 def tfvars(cfg, state, nodes: list[dict]) -> dict:
@@ -105,6 +132,7 @@ def tfvars(cfg, state, nodes: list[dict]) -> dict:
         "deploy_ssh_pubkey": state.deploy_pubkey(),
         "enable_backups": cfg.cloud.get("auto_backups", True),
         "enable_storage_bucket": _auto_storage(cfg.doc),
+        "storage_key_member": storage_key_member(cfg) if _auto_storage(cfg.doc) else "",
         "nodes": nodes,
     }
 

@@ -2227,8 +2227,18 @@ release with the GC; an older one makes `apply` stop with a message.
    - GCP: `<project>-<cluster>-storage`, with public access prevention, the
      same lifecycle rule, and a service account `<cluster>-storage` that may
      use only that bucket. The account is attached to the worker instances,
-     so no key exists anywhere. Attaching it stops each running worker once:
-     turning the engine on for an existing GCP cluster restarts its workers.
+     so no key exists anywhere. Attaching it stops each running worker once,
+     **all at once**: turning the engine on for an existing GCP cluster cuts
+     the power of every running machine on it, and they boot again cold
+     (memory lost, recent writes not yet synced lost). To avoid it, make an
+     account and a key yourself and set `[gcp] storage_key_file = "<key>"`
+     (relative to `cluster.toml`) before the engine first goes on: terraform
+     gives that account the bucket instead and changes nothing on the static
+     workers, and the key goes to each as `/etc/boxd/storage-gcp.json`
+     (0600), named by its `bucket.toml`. Pool workers run as the storage
+     account either way (their template names it: no stop). Switching an
+     existing cluster from the attached account to a key detaches it, which
+     stops the workers too; `plan` says so.
 3. Every worker gets `[storage_engine]` in `worker.toml` and the bucket's
    details in `/etc/boxd/bucket.toml` (mode 0600, owned by `boxd`); control,
    proxy and console nodes get neither. Each cluster's objects live under its

@@ -351,14 +351,14 @@ def _validate_gcp(doc: dict, names: list, errs: list[str]) -> None:
     if key is not None and not (isinstance(key, str) and key):
         errs.append("[gcp].autoscaler_key_file must be the path of a service account key "
                     "(JSON), relative to cluster.toml")
-    if key is None:
+    if key is None and not g.get("storage_key_file"):
         both = [n.get("name") for n in doc.get("nodes", []) if isinstance(n, dict)
                 and {"control", "worker"} <= {str(r).partition(":")[0]
                                               for r in n.get("roles", [])}]
         if both:
             errs.append(f"{', '.join(map(str, both))}: a node that is both control and worker "
                         "can't carry the autoscaler's service account beside the workers' one; "
-                        "set [gcp] autoscaler_key_file")
+                        "set [gcp] autoscaler_key_file (or storage_key_file)")
 
 
 def _validate_size(p: dict, where: str, errs: list[str]) -> None:

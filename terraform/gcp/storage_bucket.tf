@@ -41,3 +41,12 @@ resource "google_storage_bucket_iam_member" "storage" {
   role   = "roles/storage.objectAdmin"
   member = "serviceAccount:${google_service_account.storage[0].email}"
 }
+
+# [gcp] storage_key_file: the static workers reach the bucket with that key's
+# account instead of an attached one (attaching stops a running instance).
+resource "google_storage_bucket_iam_member" "storage_key" {
+  count  = var.enable_storage_bucket && var.storage_key_member != "" ? 1 : 0
+  bucket = google_storage_bucket.storage[0].name
+  role   = "roles/storage.objectAdmin"
+  member = var.storage_key_member
+}

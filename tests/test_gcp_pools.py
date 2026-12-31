@@ -97,6 +97,20 @@ class Validation(unittest.TestCase):
         doc["nodes"][0]["data_disk_gb"] = 100
         self.assertIn("set [gcp] autoscaler_key_file", validate(doc))
 
+    def test_storage_key_file(self):
+        self.assertEqual(validate(gcp_doc(storage_key_file="storage.json")), "")
+        self.assertIn("must be the path of a service account key",
+                      validate(gcp_doc(storage_key_file="")))
+        doc = gcp_doc(storage_key_file="storage.json", static_worker=True)
+        del doc["storage_engine"]
+        del doc["worker_pools"]
+        self.assertIn("storage_key_file is for the bucket terraform makes", validate(doc))
+
+    def test_a_combined_control_worker_may_use_a_storage_key(self):
+        doc = gcp_doc(storage_key_file="storage.json")
+        doc["nodes"][0]["roles"].append("worker")
+        self.assertNotIn("autoscaler_key_file", validate(doc))
+
     def test_node_min_cpu_platform(self):
         doc = gcp_doc(static_worker=True)
         doc["nodes"][1]["min_cpu_platform"] = "Intel Ice Lake"
@@ -181,6 +195,30 @@ class GcpRender(GcpRenderBase):
         pool = tomllib.loads(files[f"deploy-config/{CTL}/autoscaler.toml"])["pools"][0]
         self.assertEqual(pool["gcp"]["credentials_file"], worker_pools.GCP_KEY_PATH)
 
+    def test_a_storage_key_goes_to_the_static_workers_only(self):
+        doc = gcp_doc(static_worker=True, storage_key_file="storage.json")
+        r = self.renderer(doc)
+        key = json.dumps({"type": "service_account", "client_email": "w@p.iam.gserviceaccount.com"})
+        with mock.patch("builtins.open", mock.mock_open(read_data=key)):
+            files = r.deploy_configs()
+            inv = r.group_vars()
+            spec_store = r.storage_store()
+        self.assertEqual(files[f"deploy-config/{W0}/storage-gcp.json"], key)
+        bucket = tomllib.loads(files[f"deploy-config/{W0}/bucket.toml"])
+        self.assertEqual(bucket["service_account"], gcp_cloud.STORAGE_KEY_PATH)
+        self.assertEqual(bucket["bucket"], "p-boxd-gcp-demo-storage")
+        self.assertNotIn(f"deploy-config/{CTL}/storage-gcp.json", files)
+        self.assertIn("boxd_storage_gcp_key: true", inv)
+        # The pool's spec carries storage_store(): no key (its workers run as the account).
+        self.assertNotIn("service_account", spec_store)
+
+    def test_no_storage_key_by_default(self):
+        r = self.renderer(gcp_doc(static_worker=True))
+        files = r.deploy_configs()
+        self.assertNotIn("service_account", tomllib.loads(files[f"deploy-config/{W0}/bucket.toml"]))
+        self.assertFalse(any(k.endswith("storage-gcp.json") for k in files))
+        self.assertIn("boxd_storage_gcp_key: false", r.group_vars())
+
     @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
     def test_the_spec_says_a_pd_data_disk(self):
         r = self.renderer()
@@ -220,6 +258,19 @@ class Tfvars(unittest.TestCase):
             json.dump({"type": "authorized_user"}, fh)
         with self.assertRaises(InstallError):
             gcp_cloud.autoscaler_member(cfg)
+
+    def test_the_storage_key_s_account(self):
+        d = tempfile.mkdtemp(prefix="gcp-key-")
+        with open(os.path.join(d, "s.json"), "w") as fh:
+            json.dump({"type": "service_account", "client_email": "w@p.iam.gserviceaccount.com"}, fh)
+        cfg = config.Config(gcp_doc(static_worker=True, storage_key_file="s.json"))
+        cfg.base_dir = d
+        st = State(tempfile.mkdtemp(prefix="gcp-tfvars-"))
+        st.deploy_pubkey = lambda: "ssh-ed25519 AAAA deploy\n"
+        with mock.patch.object(gcp_cloud, "_resolve_boot_image", return_value="img"):
+            tv = gcp_cloud.tfvars(cfg, st, [{"name": n.name} for n in cfg.nodes])
+        self.assertEqual(tv["storage_key_member"], "serviceAccount:w@p.iam.gserviceaccount.com")
+        self.assertEqual(tv["autoscaler_member"], "")
 
 
 class Gcloud:

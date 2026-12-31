@@ -65,8 +65,9 @@ def account_change_warning(plan: dict) -> str | None:
     if names := account_changes(plan):
         return (f"this changes the service account of {', '.join(names)}: Compute Engine "
                 "changes it only while an instance is stopped, so terraform stops and starts "
-                "them, all at once (on GCP with [[worker_pools]], [gcp] autoscaler_key_file "
-                "avoids it for the control nodes)")
+                "them, all at once ([gcp] storage_key_file avoids it for workers when the "
+                "storage engine first goes on, autoscaler_key_file for the control nodes with "
+                "[[worker_pools]])")
     return None
 
 def save(cfg, state, plan: dict) -> None:

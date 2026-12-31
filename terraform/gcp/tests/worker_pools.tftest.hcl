@@ -74,6 +74,10 @@ run "pool_with_an_attached_account" {
     error_message = "a static worker keeps the storage account"
   }
   assert {
+    condition     = length(google_storage_bucket_iam_member.storage_key) == 0
+    error_message = "no storage key, no grant for one"
+  }
+  assert {
     condition     = strcontains(google_project_iam_member.autoscaler_instances[0].condition[0].expression, "startsWith(\"boxd-tftest-\")")
     error_message = "instance admin only on the cluster's instance names"
   }
@@ -108,5 +112,29 @@ run "pool_with_a_key_file" {
   assert {
     condition     = google_project_iam_member.autoscaler_instances[0].member == "serviceAccount:theirs@tftest.iam.gserviceaccount.com"
     error_message = "the grants go to the key's account"
+  }
+}
+
+run "static_workers_with_a_storage_key" {
+  command = plan
+  variables {
+    worker_pools_on    = true
+    storage_key_member = "serviceAccount:theirs-storage@tftest.iam.gserviceaccount.com"
+  }
+  assert {
+    condition     = length(google_compute_instance.node["worker-0"].service_account) == 0
+    error_message = "with a storage key the static worker gets no account (attaching stops it)"
+  }
+  assert {
+    condition     = google_storage_bucket_iam_member.storage_key[0].member == "serviceAccount:theirs-storage@tftest.iam.gserviceaccount.com" && google_storage_bucket_iam_member.storage_key[0].role == "roles/storage.objectAdmin"
+    error_message = "the key's account gets the storage bucket"
+  }
+  assert {
+    condition     = output.worker_pool_gcp.service_account == "tftest-storage@tftest.iam.gserviceaccount.com"
+    error_message = "pool workers still run as the storage account"
+  }
+  assert {
+    condition     = one(google_compute_instance.node["control-0"].service_account).email == "tftest-scaler@tftest.iam.gserviceaccount.com"
+    error_message = "the control's account is unchanged"
   }
 }
