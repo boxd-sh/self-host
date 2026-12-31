@@ -515,7 +515,9 @@ def _removal_steps(role: str, node_id: int) -> list[str]:
                 "first:",
                 f"    boxd-ctl node drain {wid}",
                 f"    boxd-ctl node mark-dead {wid}",
-                f"    boxd-ctl remove-peer {node_id}      (on the leader)"]
+                f"    boxd-ctl remove-peer {node_id}      (on the leader)",
+                # Its endpoint row outlives remove-peer, and `status` lists it otherwise.
+                f"    boxd-ctl node remove {wid}"]
     if role == "proxy":
         return [f"proxy proxy-{node_id}: every machine placed on it resolves to it and has its "
                 "SSH port there. boxd can't move machines to another proxy yet, so they become "
