@@ -46,12 +46,16 @@
         boxd_assets_on_node: true
   rescue:
     - name: Fall back to copying assets over ssh
-      # A no_log task's result is censored, so its msg/stderr come out empty.
+      # The rescue gets the failed task's result as it was, no_log or not: a
+      # failed download's message names the URL, which carries the license's
+      # download path. It is masked here, and so is any 64-hex id left over.
       debug:
         msg: >-
           warning: "{{ ansible_failed_task.name }}" failed, so assets go over ssh
-          (slower). {{ ansible_failed_result.msg | default('') }}
-          {{ ansible_failed_result.stderr | default('') }}
+          (slower). {{ ((ansible_failed_result.msg | default('')) ~ ' '
+          ~ (ansible_failed_result.stderr | default('')))
+          | replace(boxd_assets_url | default('-'), '<the assets URL>')
+          | regex_replace('[0-9a-f]{64}', '<download id>') }}
 
     - name: Copy assets over ssh
       set_fact:
