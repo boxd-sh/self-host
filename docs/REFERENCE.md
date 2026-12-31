@@ -2074,8 +2074,12 @@ a service account `<cluster>-scaler` and attaches it to the control nodes.
 Compute Engine attaches one only to a stopped instance, so that apply stops
 and starts the control nodes, **all at once**: the cluster is down for that
 minute or two, and so are a control node's other roles (proxy, dns). Adding
-or removing the pool, or switching to or from a key file, does the same. To
-avoid it, make the account and a key yourself and name
+or removing the pool, or switching to or from a key file, does the same.
+Switching also leaves the pool unscaled for several minutes: terraform moves
+the grants to the new account first, and the autoscaler keeps calling as the
+old one (its log says `list instances: … 403`) until apply's ansible step
+restarts it. It launches and retires nothing in that time, and the cluster's
+machines are not affected. To avoid both, make the account and a key yourself and name
 the key file (relative to `cluster.toml`); terraform then gives that account
 the grants instead and changes nothing on the controls, and the key goes to
 each control as `/etc/boxd/autoscaler-gcp.json`. Either way the account may:
