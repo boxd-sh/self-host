@@ -2261,7 +2261,8 @@ not come back: users, orgs and machines live on the control nodes, so the
 rebuilt cluster starts empty, with a **new cluster ID**. A license key bound
 to the old ID is refused there (`apply` stops after the nodes are up); ask
 boxd for a new key. An unbound key keeps working. Buckets with objects in
-them are never deleted: the backups bucket (`<project>-backups` on GCP,
+them are never deleted: the backups bucket (`<project>-<cluster>-backups` on GCP,
+or `<project>-backups` for a cluster an older installer made;
 `<cluster>-backups-<account>-<region>` on AWS), the
 [snapshot archive](#snapshot-archive) bucket, and the
 [storage engine's](#bucket-storage-storage_engine) (`<cluster>-storage-…` on AWS,

@@ -1,11 +1,18 @@
 resource "google_storage_bucket" "backups" {
-  count    = var.enable_backups ? 1 : 0
-  name     = "${var.project}-backups"
+  count = var.enable_backups ? 1 : 0
+  # After the cluster, as GKE's and the storage bucket are, so two clusters fit in one project.
+  # A cluster made before this has "<project>-backups" and keeps it: a bucket's name can't
+  # change, and the replacement terraform would plan instead fails (force_destroy = false).
+  name     = "${var.project}-${var.cluster_name}-backups"
   location = var.region
   project  = var.project
 
   uniform_bucket_level_access = true
   force_destroy               = false
+
+  lifecycle {
+    ignore_changes = [name]
+  }
 
   depends_on = [google_project_service.services]
 }

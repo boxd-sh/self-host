@@ -118,7 +118,14 @@ class Validation(unittest.TestCase):
         self.assertIn("must be <= 22 chars on GCP", validate(doc))
         doc["cluster"]["name"] = "a" * 22
         doc["gcp"]["project"] = "p" * 40
-        self.assertIn("over GCS's 63", validate(doc))
+        self.assertIn("the storage bucket name", validate(doc))
+        self.assertIn("the backups bucket name", validate(doc))
+        # Without the storage engine the backups bucket is still checked.
+        del doc["storage_engine"]
+        self.assertIn("the backups bucket name", validate(doc))
+        self.assertNotIn("the storage bucket name", validate(doc))
+        doc["gcp"]["auto_backups"] = False
+        self.assertNotIn("over GCS's 63", validate(doc))
 
     def test_aws_bucket_access_vpc_counts_the_storage_bucket(self):
         doc = engine_doc(auto_backups=False, bucket_access="vpc")

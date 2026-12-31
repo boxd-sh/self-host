@@ -80,3 +80,35 @@ run "storage_bucket" {
     error_message = "only workers get the storage account"
   }
 }
+
+run "backups_bucket_named_after_the_cluster" {
+  command = plan
+  variables {
+    enable_backups = true
+  }
+  assert {
+    condition     = google_storage_bucket.backups[0].name == "tftest-tftest-backups"
+    error_message = "the backups bucket is <project>-<cluster>-backups, so two clusters fit in a project"
+  }
+}
+
+# A cluster an older installer made has "<project>-backups" in its state: a later plan keeps
+# that name (no replacement). Stood in for here by the state of a cluster named otherwise.
+run "existing_backups_bucket_keeps_its_name_apply" {
+  command = apply
+  variables {
+    enable_backups = true
+    cluster_name   = "older"
+  }
+}
+
+run "existing_backups_bucket_keeps_its_name" {
+  command = plan
+  variables {
+    enable_backups = true
+  }
+  assert {
+    condition     = google_storage_bucket.backups[0].name == "tftest-older-backups"
+    error_message = "a backups bucket already in state keeps its name"
+  }
+}
