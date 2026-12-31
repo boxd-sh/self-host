@@ -31,6 +31,14 @@ BUCKET_OPEN_TIMEOUT = 120
 OPEN_LINE = "storage engine: the bucket is open"
 OFF_LINE = "storage engine: bucket mode is off on this worker"
 FILE_ONLY_LINE = "built without the `bucket` feature"
+# A refusal of the bucket's account (object_store's 403/401 texts, GCS's own). On GCP the apply
+# that grants the account the bucket (the storage account's, or [gcp] storage_key_file's) can
+# start the worker before the grant reaches GCS (IAM: up to ~7 min), and boxd-worker tries its
+# bucket once: apply restarts it until the grant works (machines run on through a restart).
+PERMISSION_REFUSED = ("lacked the necessary privileges", "lacked valid authentication",
+                      "403 Forbidden", "Permission '", "does not have storage.")
+PERMISSION_WAIT = 600
+PERMISSION_RESTART_EVERY = 60
 
 class Context:
     """What apply learned before terraform: whether the guard is engaged, and
@@ -170,11 +178,24 @@ def wait_bucket_open(cfg, timeout: int = BUCKET_OPEN_TIMEOUT) -> None:
         return
     for node in cfg.nodes_with("worker"):
         deadline = time.time() + timeout
+        grant_deadline = time.time() + PERMISSION_WAIT
+        restarted = None
         while True:
             line = cluster.worker_bucket_line(cfg, node)
             if OPEN_LINE in line:
                 log(f"{node.name}: the storage engine's bucket is open")
                 break
+            if OFF_LINE in line and cfg.cloud_name == "gcp" \
+                    and any(m in line for m in PERMISSION_REFUSED) \
+                    and time.time() < grant_deadline:
+                if restarted is None or time.time() - restarted >= PERMISSION_RESTART_EVERY:
+                    log(f"{node.name}: its bucket refused the account, likely a grant still "
+                        "reaching Cloud Storage: restarting boxd-worker to try again")
+                    cluster.restart_worker(cfg, node)
+                    restarted = time.time()
+                    deadline = max(deadline, restarted + timeout)
+                time.sleep(5)
+                continue
             if OFF_LINE in line:
                 raise InstallError(f"{node.name} could not open the storage engine's bucket:\n"
                                    f"  {line.strip()[-600:]}\nCheck the bucket and its "

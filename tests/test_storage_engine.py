@@ -452,6 +452,35 @@ class BucketOpen(Base):
         with self.assertRaisesRegex(InstallError, "could not open the storage engine's bucket"):
             self.wait(["WARN storage engine: bucket mode is off on this worker: 403 Forbidden"])
 
+    def test_gcp_restarts_the_worker_while_the_grant_propagates(self):
+        refused = ("ERROR storage engine: bucket mode is off on this worker: The operation lacked "
+                   "the necessary privileges to complete for path engine/p/x: 403 Forbidden")
+        lines = ["", refused, refused, "INFO storage engine: the bucket is open elapsed_ms=90"]
+        with mock.patch.object(storage_engine.cluster, "worker_bucket_line", side_effect=lines), \
+                mock.patch.object(storage_engine.cluster, "restart_worker") as restart:
+            storage_engine.wait_bucket_open(self.cfg(engine_doc(cloud="gcp")), timeout=60)
+        # One restart: the second refusal is within PERMISSION_RESTART_EVERY of it.
+        self.assertEqual(restart.call_count, 1)
+
+    def test_gcp_gives_up_on_a_refusal_after_the_wait(self):
+        refused = "ERROR storage engine: bucket mode is off on this worker: 403 Forbidden"
+        clock = iter(range(0, 10000, 30))
+        with mock.patch.object(storage_engine.time, "time", lambda: next(clock)), \
+                mock.patch.object(storage_engine.cluster, "worker_bucket_line",
+                                  side_effect=lambda *a: refused), \
+                mock.patch.object(storage_engine.cluster, "restart_worker") as restart, \
+                self.assertRaisesRegex(InstallError, "could not open the storage engine's bucket"):
+            storage_engine.wait_bucket_open(self.cfg(engine_doc(cloud="gcp")), timeout=60)
+        self.assertGreater(restart.call_count, 1)
+
+    def test_gcp_fails_at_once_on_another_error(self):
+        with mock.patch.object(storage_engine.cluster, "restart_worker") as restart, \
+                self.assertRaisesRegex(InstallError, "could not open the storage engine's bucket"):
+            with mock.patch.object(storage_engine.cluster, "worker_bucket_line", side_effect=[
+                    "ERROR storage engine: bucket mode is off on this worker: bucket not found"]):
+                storage_engine.wait_bucket_open(self.cfg(engine_doc(cloud="gcp")), timeout=60)
+        restart.assert_not_called()
+
     def test_a_file_only_worker(self):
         with self.assertRaisesRegex(InstallError, "built without the storage engine"):
             self.wait(["this boxd-worker was built without the `bucket` feature; remove …"])

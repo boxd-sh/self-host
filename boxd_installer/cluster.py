@@ -193,6 +193,10 @@ def worker_bucket_line(cfg, node) -> str:
                check=False, capture=True, quiet=True)
     return res.stdout or ""
 
+def restart_worker(cfg, node) -> None:
+    """Restart boxd-worker on a host node; its machines run on (one VMM each)."""
+    _ssh(cfg, node, "sudo systemctl restart boxd-worker", check=False)
+
 def machine_count(cfg) -> int:
     """The machines `boxd-ctl vm list` shows: "no vms", or a header line and
     one line each."""
