@@ -4,6 +4,8 @@ from cluster.toml + allocation + terraform outputs.
 Projection map — which cluster.toml service tables reach which service —
 mirrors how the boxd binaries share one BoxdConfig schema.
 """
+import os
+
 from . import clouds, config, local_ca, private_services, telemetry, toml_emit, windows
 from .config import OIDC_REQUIRED, resolver_addr, rust_trim
 from .util import InstallError, log
@@ -406,8 +408,35 @@ class Renderer:
         p = worker_pools.pool(self.cfg)
         if p is None:
             return None
-        doc = worker_pools.autoscaler_doc(self.cfg, p, self.tf)
+        doc = worker_pools.autoscaler_doc(self.cfg, p, self.tf, self.state)
         return None if doc is None else toml_emit.dumps(doc, header=HEADER)
+
+    def autoscaler_gcp_key(self) -> str | None:
+        """[gcp] autoscaler_key_file's contents, for the controls; None without one."""
+        from . import worker_pools
+        name = worker_pools.autoscaler_key_file(self.cfg.doc) \
+            if self.cfg.cloud_name == "gcp" else None
+        if not name:
+            return None
+        path = os.path.join(self.cfg.base_dir, name)
+        try:
+            with open(path) as fh:
+                return fh.read()
+        except OSError as e:
+            raise InstallError(f"[gcp].autoscaler_key_file {name}: {e.strerror}") from None
+
+    def storage_gcp_key(self) -> str | None:
+        """[gcp] storage_key_file's contents, for the static workers; None without one."""
+        from .clouds import gcp as gcp_cloud
+        name = gcp_cloud.storage_key_file(self.cfg.doc) if self.cfg.cloud_name == "gcp" else None
+        if not name:
+            return None
+        path = os.path.join(self.cfg.base_dir, name)
+        try:
+            with open(path) as fh:
+                return fh.read()
+        except OSError as e:
+            raise InstallError(f"[gcp].storage_key_file {name}: {e.strerror}") from None
 
     def _acme_table(self) -> dict:
         ca = self.cfg.acme_ca
@@ -651,8 +680,12 @@ class Renderer:
         docs = {"control": self.control_doc, "proxy": self.proxy_doc,
                 "dns": self.dns_doc, "worker": self.worker_doc,
                 "console": self.console_doc}
+        from .clouds import gcp as gcp_cloud
         out = {}
         store = self.storage_store()
+        # The static workers' key ([gcp] storage_key_file); pool workers run as the attached
+        # account their template names, and their spec's bucket.toml names no key.
+        storage_key = self.storage_gcp_key() if store else None
         for node in self.cfg.nodes:
             for role in node.roles:
                 if role in docs:
@@ -660,10 +693,18 @@ class Renderer:
                         toml_emit.dumps(docs[role](node), header=HEADER)
             # Workers only (a node that is also control gets it as a worker).
             if store and node.has("worker"):
-                out[f"deploy-config/{node.name}/bucket.toml"] = toml_emit.dumps(store, header=HEADER)
+                node_store = store
+                if storage_key is not None:
+                    node_store = {**store, "service_account": gcp_cloud.STORAGE_KEY_PATH}
+                    out[f"deploy-config/{node.name}/storage-gcp.json"] = storage_key
+                out[f"deploy-config/{node.name}/bucket.toml"] = \
+                    toml_emit.dumps(node_store, header=HEADER)
         if autoscaler := self.autoscaler_toml():
+            key = self.autoscaler_gcp_key()
             for node in self.cfg.nodes_with("control"):
                 out[f"deploy-config/{node.name}/autoscaler.toml"] = autoscaler
+                if key is not None:
+                    out[f"deploy-config/{node.name}/autoscaler-gcp.json"] = key
         return out
 
     def inventory(self) -> str:
@@ -726,6 +767,10 @@ class Renderer:
         # The worker role ships deploy-config/<worker>/bucket.toml (0600), or
         # removes a bucket file left from before.
         lines.append(f"boxd_storage_engine: {'true' if config.storage_engine_on(cfg.doc) else 'false'}")
+        # [gcp] storage_key_file: the worker role ships deploy-config/<worker>/storage-gcp.json
+        # (0600), or removes a key left from before.
+        key = config.storage_engine_on(cfg.doc) and self.storage_gcp_key() is not None
+        lines.append(f"boxd_storage_gcp_key: {'true' if key else 'false'}")
         # The resolvers boxes' DNS goes to (boxd-worker's BOXD_DNS_UPSTREAM); unset: boxd's
         # default.
         if (upstream := self.dns_upstream()) is not None:
@@ -743,6 +788,9 @@ class Renderer:
         # [[worker_pools]]: the controls run boxd-autoscaler (once terraform has the pool's
         # launch template) and the enrollment listener (its certificate from the keys).
         lines.append(f"boxd_autoscaler: {'true' if self.autoscaler_toml() else 'false'}")
+        lines.append(f"boxd_autoscaler_cloud: {cfg.cloud_name}")
+        lines.append("boxd_autoscaler_gcp_key: "
+                     f"{'true' if self.autoscaler_toml() and self.autoscaler_gcp_key() else 'false'}")
         lines.append(f"boxd_enrollment: {'true' if self.enrollment_table() else 'false'}")
         if self._routed():
             # No VXLAN mesh: boxd_workers (the bridge workers) is empty.

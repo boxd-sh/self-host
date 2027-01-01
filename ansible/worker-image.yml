@@ -1,11 +1,13 @@
-# The worker image of a [[worker_pools]] pool (boxd_installer/ami.py): the
-# release's worker installed as roles/boxd-worker installs it, with nothing of
-# one host or one cluster. ami.py runs this on a builder instance of the
-# pool's type, then makes the image from it.
+# The worker image of a [[worker_pools]] pool (boxd_installer/ami.py on AWS,
+# gce_image.py on GCP, which passes boxd_image_cloud=gcp): the release's
+# worker installed as roles/boxd-worker installs it, with nothing of one host
+# or one cluster. The installer runs this on a builder instance of the pool's
+# type, then makes the image from it.
 #
 # What a worker needs that the roles would take from the cluster comes at its
-# first boot instead, from its spec in SSM Parameter Store
-# (images/aws-worker/boxd-worker-bootstrap). The release's data-disk files go
+# first boot instead, from its spec (SSM Parameter Store on AWS,
+# images/aws-worker/boxd-worker-bootstrap; Secret Manager on GCP,
+# images/gcp-worker/boxd-worker-bootstrap). The release's data-disk files go
 # to a seed directory, copied onto the data disk at every boot.
 - hosts: worker_image
   become: true
@@ -24,7 +26,18 @@
     boxd_worker_swapfiles: []
     boxd_private_service_bounds: []
     boxd_windows_files: []
+    boxd_image_cloud: aws
     boxd_image_files: "{{ playbook_dir }}/../images/aws-worker"
+    # The boot scripts of each cloud (the seed copy and the unit are AWS's on both).
+    boxd_image_scripts:
+      aws:
+        - "{{ boxd_image_files }}/boxd-worker-bootstrap"
+        - "{{ boxd_image_files }}/boxd-worker-seed"
+        - "{{ boxd_image_files }}/boxd-aws"
+      gcp:
+        - "{{ playbook_dir }}/../images/gcp-worker/boxd-worker-bootstrap"
+        - "{{ boxd_image_files }}/boxd-worker-seed"
+        - "{{ playbook_dir }}/../images/gcp-worker/boxd-gcp"
   roles:
     - boxd-common
     - docker
@@ -32,15 +45,12 @@
   post_tasks:
     - name: Install the worker pool's boot scripts
       copy:
-        src: "{{ boxd_image_files }}/{{ item }}"
-        dest: "/usr/local/sbin/{{ item }}"
+        src: "{{ item }}"
+        dest: "/usr/local/sbin/{{ item | basename }}"
         owner: root
         group: root
         mode: "0755"
-      loop:
-        - boxd-worker-bootstrap
-        - boxd-worker-seed
-        - boxd-aws
+      loop: "{{ boxd_image_scripts[boxd_image_cloud] }}"
 
     - name: Install the boot unit
       copy:

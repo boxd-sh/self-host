@@ -452,6 +452,35 @@ class BucketOpen(Base):
         with self.assertRaisesRegex(InstallError, "could not open the storage engine's bucket"):
             self.wait(["WARN storage engine: bucket mode is off on this worker: 403 Forbidden"])
 
+    def test_gcp_restarts_the_worker_while_the_grant_propagates(self):
+        refused = ("ERROR storage engine: bucket mode is off on this worker: The operation lacked "
+                   "the necessary privileges to complete for path engine/p/x: 403 Forbidden")
+        lines = ["", refused, refused, "INFO storage engine: the bucket is open elapsed_ms=90"]
+        with mock.patch.object(storage_engine.cluster, "worker_bucket_line", side_effect=lines), \
+                mock.patch.object(storage_engine.cluster, "restart_worker") as restart:
+            storage_engine.wait_bucket_open(self.cfg(engine_doc(cloud="gcp")), timeout=60)
+        # One restart: the second refusal is within PERMISSION_RESTART_EVERY of it.
+        self.assertEqual(restart.call_count, 1)
+
+    def test_gcp_gives_up_on_a_refusal_after_the_wait(self):
+        refused = "ERROR storage engine: bucket mode is off on this worker: 403 Forbidden"
+        clock = iter(range(0, 10000, 30))
+        with mock.patch.object(storage_engine.time, "time", lambda: next(clock)), \
+                mock.patch.object(storage_engine.cluster, "worker_bucket_line",
+                                  side_effect=lambda *a: refused), \
+                mock.patch.object(storage_engine.cluster, "restart_worker") as restart, \
+                self.assertRaisesRegex(InstallError, "could not open the storage engine's bucket"):
+            storage_engine.wait_bucket_open(self.cfg(engine_doc(cloud="gcp")), timeout=60)
+        self.assertGreater(restart.call_count, 1)
+
+    def test_gcp_fails_at_once_on_another_error(self):
+        with mock.patch.object(storage_engine.cluster, "restart_worker") as restart, \
+                self.assertRaisesRegex(InstallError, "could not open the storage engine's bucket"):
+            with mock.patch.object(storage_engine.cluster, "worker_bucket_line", side_effect=[
+                    "ERROR storage engine: bucket mode is off on this worker: bucket not found"]):
+                storage_engine.wait_bucket_open(self.cfg(engine_doc(cloud="gcp")), timeout=60)
+        restart.assert_not_called()
+
     def test_a_file_only_worker(self):
         with self.assertRaisesRegex(InstallError, "built without the storage engine"):
             self.wait(["this boxd-worker was built without the `bucket` feature; remove …"])
@@ -630,6 +659,31 @@ class Destroy(unittest.TestCase):
         self.assertIsNone(storage_engine.kept_buckets(["aws_s3_bucket.storage[0]",
                                                        'aws_instance.node["w"]']))
         self.assertIsNone(storage_engine.kept_buckets([]))
+
+    def test_kept_gcp_buckets_keep_the_project_services(self):
+        # GCP: a bucket that holds objects keeps the project services it
+        # depends on in state too (the GCP harness's destroy, 2026-12-31).
+        services = [f'google_project_service.services["{s}.googleapis.com"]'
+                    for s in ("compute", "iam", "iap", "publicca", "storage")]
+        self.assertEqual(storage_engine.kept_buckets(
+            ["google_storage_bucket.storage[0]", *services, "google_storage_bucket.backups[0]"]),
+            ["google_storage_bucket.storage[0]", "google_storage_bucket.backups[0]"])
+        # The services alone, or beside anything else, are a real failure.
+        self.assertIsNone(storage_engine.kept_buckets(services))
+        self.assertIsNone(storage_engine.kept_buckets(
+            ["google_storage_bucket.storage[0]", *services, 'google_compute_instance.node["w"]']))
+
+    def test_every_gcp_project_service_outlives_destroy(self):
+        # kept_buckets leaves these in state; that is only nothing left
+        # behind while their destroy disables no API.
+        import glob, re
+        tf = os.path.join(os.path.dirname(__file__), "..", "terraform", "gcp", "*.tf")
+        blocks = [m.group(0) for f in glob.glob(tf)
+                  for m in re.finditer(r'resource "google_project_service" "[^"]+" \{.*?\n\}',
+                                       open(f).read(), re.S)]
+        self.assertTrue(blocks)
+        for b in blocks:
+            self.assertRegex(b, r"disable_on_destroy\s*=\s*false", b)
 
     def destroy(self, error, left):
         d = tempfile.mkdtemp(prefix="storage-destroy-")

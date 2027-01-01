@@ -148,7 +148,7 @@ class RemovedMembers(unittest.TestCase):
         wid = self.ids[f"{WORKER}/worker"]
         _, warning, _ = self.check(without(self.doc, WORKER), "y")
         for cmd in (f"boxd-ctl node drain worker-{wid}", f"boxd-ctl node mark-dead worker-{wid}",
-                    f"boxd-ctl remove-peer {wid}"):
+                    f"boxd-ctl remove-peer {wid}", f"boxd-ctl node remove worker-{wid}"):
             self.assertIn(cmd, warning)
 
     def test_moved_non_raft_role_asks_nothing(self):

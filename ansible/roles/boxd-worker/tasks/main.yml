@@ -74,6 +74,26 @@
 # boxd refuses a bucket file group or others can read (it holds the bucket's
 # key on AWS and metal). Here, before the worker's first start below and its
 # restart (handlers run last), so the worker never starts without it.
+# [gcp] storage_key_file: the key bucket.toml's service_account names. Before
+# the bucket file, for the same reason; 0600 and owned by boxd (boxd refuses a
+# key file group or others can read).
+- name: Copy the storage engine's Cloud Storage key
+  copy:
+    src: "{{ boxd_config_local_dir }}/{{ inventory_hostname }}/storage-gcp.json"
+    dest: "{{ boxd_config_dir }}/storage-gcp.json"
+    owner: "{{ boxd_user }}"
+    group: "{{ boxd_group }}"
+    mode: "0600"
+  when: boxd_storage_gcp_key | default(false) | bool and not (boxd_image_build | bool)
+  notify: restart boxd service
+
+- name: Remove a storage key no longer configured
+  file:
+    path: "{{ boxd_config_dir }}/storage-gcp.json"
+    state: absent
+  when: not (boxd_storage_gcp_key | default(false) | bool) and not (boxd_image_build | bool)
+  notify: restart boxd service
+
 - name: Copy the storage engine's bucket config
   copy:
     src: "{{ boxd_config_local_dir }}/{{ inventory_hostname }}/bucket.toml"

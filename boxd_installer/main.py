@@ -126,7 +126,8 @@ def cmd_destroy(args) -> int:
         state = State(args.state_dir)
         tfvars = os.path.join(args.out_dir, "terraform.tfvars.json")
         tf.init(cfg)
-        if cfg.cloud_name == "aws" and _had_pools(cfg, state):
+        if cfg.cloud_name in ("aws", "gcp") and not clouds.kubernetes(cfg) \
+                and _had_pools(cfg, state):
             _destroy_pools(cfg, state)
         if clouds.kubernetes(cfg):
             _destroy_gke_prepare(cfg, state, args.out_dir)
@@ -162,41 +163,55 @@ def _had_pools(cfg, state) -> bool:
                 or os.path.exists(os.path.join(state.keys_dir, state_mod.WORKER_JOIN_TOKEN)))
 
 def _destroy_pools(cfg, state) -> None:
-    """AWS, before terraform: what [[worker_pools]] made outside terraform.
-    The instances the autoscaler launched (terraform can't delete the
-    subnets, security group and roles while they run), the specs in SSM,
-    the worker payloads in the state bucket and the cluster's worker images."""
-    from . import ami, aws_pool
+    """Before terraform: what [[worker_pools]] made outside terraform. The
+    instances the autoscaler launched (terraform can't delete the subnets,
+    security group and roles while they run), the specs (SSM on AWS, Secret
+    Manager on GCP), the worker payloads in the state bucket, the cluster's
+    worker images and, on GCP, the pool's instance templates."""
+    backend, images = worker_pools.backend(cfg), worker_pools.images(cfg)
     cluster.set_keys_dir(state.keys_dir)
     try:
         cluster.set_tf_outputs(tf.cached_outputs(state))
     except InstallError:
         pass
-    aws_pool.terminate_all(cfg, yes=True)
-    aws_pool.delete_all_specs(cfg)
-    aws_pool.delete_payloads(cfg)
-    ami.delete_all(cfg)
+    backend.terminate_all(cfg, yes=True)
+    backend.delete_all_specs(cfg)
+    backend.delete_payloads(cfg)
+    if cfg.cloud_name == "gcp":
+        backend.delete_all_templates(cfg)
+    images.delete_all(cfg)
     # Records of this cluster's pool; the next one starts without them.
     state.data.pop("worker_pools", None)
     state.data.pop(apply.AUTOSCALER_PAUSED, None)
     state.save()
 
-def cmd_aws(args) -> int:
-    """`./boxd-install aws build-ami`: build the [[worker_pools]] pool's worker
-    image of the current release, as apply would (apply then puts it in the
-    launch template). `./boxd-install aws terminate-pool-instances [--yes]`:
-    terminate every instance the autoscaler launched, with what runs on them;
-    the autoscaler is paused first, and stays paused."""
+# `./boxd-install pool ACTION`, and the older `./boxd-install aws ACTION` names.
+POOL_ACTIONS = {"build-image": "build-image", "build-ami": "build-image",
+                "terminate-instances": "terminate-instances",
+                "terminate-pool-instances": "terminate-instances"}
+
+
+def cmd_pool(args) -> int:
+    """`./boxd-install pool build-image` (`aws build-ami`): build the
+    [[worker_pools]] pool's worker image of the current release, as apply
+    would (apply then puts it in the launch or instance template).
+    `./boxd-install pool terminate-instances [--yes]` (`aws
+    terminate-pool-instances`): terminate every instance the autoscaler
+    launched, with what runs on them; the autoscaler is paused first, and
+    stays paused."""
     cfg = config.load(args.cluster)
-    if cfg.cloud_name != "aws":
-        raise InstallError("`aws` commands are for an [aws] cluster")
-    from . import ami, aws_pool
+    if args.cmd == "aws" and cfg.cloud_name != "aws":
+        raise InstallError("`aws` commands are for an [aws] cluster; use `pool`")
+    if cfg.cloud_name not in ("aws", "gcp"):
+        raise InstallError("`pool` commands are for an [aws] or [gcp] cluster")
+    action = POOL_ACTIONS[args.action]
+    backend, images = worker_pools.backend(cfg), worker_pools.images(cfg)
     with remote_state.synced(cfg, args.state_dir, rescue_dir=PULLED_STATE):
         state = State(args.state_dir)
         cluster.set_keys_dir(state.keys_dir)
-        if args.action == "terminate-pool-instances":
+        if action == "terminate-instances":
             cluster.set_tf_outputs(tf.cached_outputs(state))
-            aws_pool.terminate_all(cfg, yes=args.yes)
+            backend.terminate_all(cfg, yes=args.yes)
             return 0
         p = worker_pools.pool(cfg)
         if p is None:
@@ -204,8 +219,8 @@ def cmd_aws(args) -> int:
         tf.init(cfg)
         tf_out = tf.read_outputs(cfg, state)
         assets_root = assets.ensure(cfg, args.cache_dir, state)
-        image = ami.ensure(cfg, state, p, tf_out, assets_root, args.out_dir)
-    print(f"worker image {image}; the next apply puts it in the launch template")
+        image = images.ensure(cfg, state, p, tf_out, assets_root, args.out_dir)
+    print(f"worker image {image}; the next apply puts it in the pool's template")
     return 0
 
 def _destroy_gke_prepare(cfg, state, out_dir: str) -> None:
@@ -576,8 +591,13 @@ Changes take effect on the next `apply`.""")
                     help="TOML file (for `set`) / PEM file (for `set-github-key`) / "
                          "CA cert PEM (for `set-tls-ca`)")
     pp.add_argument("key", nargs="?", help="CA private key PEM (for `set-tls-ca`)")
+    pa3 = sub.add_parser("pool", help="[[worker_pools]] on AWS or GCP: build-image, "
+                                      "terminate-instances")
+    pa3.add_argument("action", choices=["build-image", "terminate-instances"])
+    pa3.add_argument("--yes", action="store_true",
+                     help="terminate-instances: do it (without, it lists them)")
     pa2 = sub.add_parser("aws", help="[[worker_pools]] on AWS: build-ami, "
-                                     "terminate-pool-instances")
+                                     "terminate-pool-instances (the same as `pool`)")
     pa2.add_argument("action", choices=["build-ami", "terminate-pool-instances"])
     pa2.add_argument("--yes", action="store_true",
                      help="terminate-pool-instances: do it (without, it lists them)")
@@ -625,7 +645,7 @@ Changes take effect on the next `apply`.""")
         rc = {"validate": cmd_validate, "render": cmd_render, "plan": cmd_plan,
               "apply": cmd_apply, "destroy": cmd_destroy, "ctl": cmd_ctl,
               "state": cmd_state, "providers": cmd_providers,
-              "windows-image": cmd_windows_image, "aws": cmd_aws}[args.cmd](args)
+              "windows-image": cmd_windows_image, "aws": cmd_pool, "pool": cmd_pool}[args.cmd](args)
     except InstallError as e:
         print(f"error: {e}", file=sys.stderr)
         rc = 1

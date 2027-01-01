@@ -70,6 +70,9 @@ def _preflight(cfg, args):
     check_relay_bundle(cfg, assets_root)
     windows.check_bundle(cfg, assets_root)
     check_pool_bundle(cfg, assets_root)
+    if cfg.cloud_name == "gcp" and worker_pools.declared(cfg.doc):
+        from . import gcp_pool
+        gcp_pool.preflight(cfg)
     check_private_service_bridges(cfg, state)
     # Before terraform: once the storage catalog is on, the engine and its
     # bucket are one-way (storage_engine.check_guard).
@@ -80,15 +83,20 @@ def _preflight(cfg, args):
 def _infrastructure(cfg, args, state, removals, assets_root: str) -> dict:
     """Phase 2: terraform makes the network, the instances and the buckets
     (terraform/<cloud>). Returns its outputs. With [[worker_pools]], the
-    pool's worker image too: when the current one has to be built, terraform
-    runs twice, before the build (the builder needs the network and the
-    pool's role) and after it (the launch template gets the image)."""
+    pool's worker image too. On AWS, when the current one has to be built,
+    terraform runs twice, before the build (the builder needs the network and
+    the pool's role) and after it (the launch template gets the image). On
+    GCP the image and the instance template are made after terraform, outside
+    it (gce_image.py, gcp_pool.ensure_template)."""
+    # Before anything changes: a refused switch must not come after terraform
+    # restarted the workers and built a pool's image.
+    check_network_mode_before_terraform(cfg, state)
     pool = worker_pools.pool(cfg)
     ami = None
-    if pool is None and cfg.cloud_name == "aws" and state.data.get("worker_pools"):
+    if pool is None and cfg.cloud_name in ("aws", "gcp") and state.data.get("worker_pools"):
         check_pool_removed(cfg)
     if pool is not None:
-        from . import ami as ami_mod
+        ami_mod = worker_pools.images(cfg)
         if cfg.cloud_name == "aws" and state.data.get("worker_pools"):
             tf.init(cfg)
             leave_worker_subnets(cfg, state)
@@ -96,20 +104,30 @@ def _infrastructure(cfg, args, state, removals, assets_root: str) -> dict:
         # starts on the old release meanwhile and misses the in-place upgrade.
         pause_for_upgrade(cfg, state, pool)
         state.ensure_enroll_pki()
-        ami, warns = ami_mod.resolve(cfg, state, pool, assets_root)
-        for warning in warns:
-            log(f"warning: {warning}")
+        # On GCP the image is resolved after terraform, which may first have to
+        # turn the Compute API on in a new project.
+        if cfg.cloud_name == "aws":
+            ami, warns = ami_mod.resolve(cfg, state, pool, assets_root)
+            for warning in warns:
+                log(f"warning: {warning}")
     # metal: the hosts exist, so there is nothing to plan or replace.
     if clouds.provisions(cfg):
         path = _plan_instances(cfg, state, args.out_dir)
+        plan_doc = control_carry.plan_json(cfg, path)
+        if why := control_carry.account_change_warning(plan_doc):
+            log(f"warning: {why}")
         # Before the apply: a replaced control node takes its state with it.
-        control_carry.save(cfg, state, control_carry.plan_json(cfg, path))
+        control_carry.save(cfg, state, plan_doc)
         tf.apply_plan(cfg, path, before=lambda: _checkpoint(cfg, args))
     # The removed nodes' instances are gone now (on metal, out of the config).
     retire_removed(state, removals)
     tf_out = tf.read_outputs(cfg, state)
     cluster.set_tf_outputs(tf_out)
-    if pool is not None and ami is None:
+    if pool is not None and cfg.cloud_name == "gcp":
+        from . import gce_image, gcp_pool
+        image = gce_image.ensure(cfg, state, pool, tf_out, assets_root, args.out_dir)
+        gcp_pool.ensure_template(cfg, state, pool, image, tf_out)
+    elif pool is not None and ami is None:
         from . import ami as ami_mod
         ami_mod.ensure(cfg, state, pool, tf_out, assets_root, args.out_dir)
         log("worker pools: terraform again, for the launch template's new image")
@@ -358,6 +376,12 @@ def plan(cfg, args) -> int:
             _plan_gke(cfg, state, args.out_dir, facts)
         else:
             check_private_service_bridges(cfg, state)
+            if (was := network_mode_change(cfg, state)) is not None:
+                last = ("the installer state has no record of the mode the last apply "
+                        "installed" if was == "unrecorded" else f'the last apply installed "{was}"')
+                log(f'warning: [network] mode = "{cfg.network_mode}", and {last}: apply '
+                    "refuses to switch modes while the cluster has machines, before terraform "
+                    "runs (remove them first, or put mode back)")
             path = _plan_instances(cfg, state, args.out_dir)
             if worker_pools.pool(cfg) is not None and cfg.cloud_name == "aws":
                 leaving = clouds.CLOUDS["aws"].worker_subnets_leaving(cfg.cloud,
@@ -365,10 +389,13 @@ def plan(cfg, args) -> int:
                 # plan opens no connection to the nodes: instance ids only.
                 if why := leaving_subnets_error(cfg, leaving, names=False):
                     log(f"warning: apply will refuse this: {why}")
+            if worker_pools.pool(cfg) is not None and cfg.cloud_name == "gcp":
+                log(gcp_pool_plan_note(cfg, state))
             control = {n.name for n in cfg.nodes_with("control")}
-            if replaced := [n for n in
-                            control_carry.replaced_nodes(control_carry.plan_json(cfg, path))
-                            if n in control]:
+            plan_doc = control_carry.plan_json(cfg, path)
+            if why := control_carry.account_change_warning(plan_doc):
+                log(f"warning: {why}")
+            if replaced := [n for n in control_carry.replaced_nodes(plan_doc) if n in control]:
                 log(f"note: this plan replaces control node(s) {', '.join(replaced)}; apply "
                     "carries their state over to the new instances")
         # terraform ends with a `terraform apply "<plan file>"` hint. That file
@@ -379,6 +406,24 @@ def plan(cfg, args) -> int:
     finally:
         shutil.rmtree(args.state_dir, ignore_errors=True)
     return 0
+
+def gcp_pool_plan_note(cfg, state) -> str:
+    """What apply does for a GCP pool outside terraform, which terraform's plan
+    can't show. Without the assets bundle a plan can't tell whether the image
+    must be built again, so it says what the last apply recorded."""
+    p = worker_pools.pool(cfg)
+    rec = state.worker_pools().get(p["name"], {})
+    if not rec.get("image"):
+        image = f"builds the worker image {cfg.name}-worker-<hash> on a builder instance"
+    else:
+        image = (f"keeps the worker image {rec['image']}, or builds another if the "
+                 "release, the host kernel or os_image_generation changed")
+    template = (f"an instance template {cfg.name}-{p['name']}-<hash> (now "
+                f"{rec['template']}, kept unless its inputs change)" if rec.get("template")
+                else f"the instance template {cfg.name}-{p['name']}-<hash>")
+    return (f"note: after terraform, apply {image}; makes {template}; writes the worker "
+            f"spec to the secret boxd-{cfg.name}-spec-<hash>; and gives the pool "
+            f"{p['name']!r} to the autoscaler (set-spec)")
 
 def _check_oidc(cfg, state) -> None:
     """The render would refuse a half-configured [oidc] only after terraform."""
@@ -470,7 +515,9 @@ def _removal_steps(role: str, node_id: int) -> list[str]:
                 "first:",
                 f"    boxd-ctl node drain {wid}",
                 f"    boxd-ctl node mark-dead {wid}",
-                f"    boxd-ctl remove-peer {node_id}      (on the leader)"]
+                f"    boxd-ctl remove-peer {node_id}      (on the leader)",
+                # Its endpoint row outlives remove-peer, and `status` lists it otherwise.
+                f"    boxd-ctl node remove {wid}"]
     if role == "proxy":
         return [f"proxy proxy-{node_id}: every machine placed on it resolves to it and has its "
                 "SSH port there. boxd can't move machines to another proxy yet, so they become "
@@ -618,15 +665,29 @@ def check_pool_bundle(cfg, assets_root: str) -> None:
     if missing:
         raise InstallError(f"[[worker_pools]] needs a release with {', '.join(missing)}; "
                            f"{cfg.assets_version} has none. Use a newer release")
+    if cfg.cloud_name == "gcp" and not autoscaler_has_gcp(assets_root):
+        raise InstallError(f"[[worker_pools]] on GCP needs a boxd-autoscaler built with "
+                           f"Compute Engine support; {cfg.assets_version}'s has none. Use a "
+                           "newer release")
+
+def autoscaler_has_gcp(assets_root: str) -> bool:
+    """Whether the release's boxd-autoscaler has its Compute Engine driver (its
+    `gcp` feature): only that driver holds the Compute API's address."""
+    import os
+    path = os.path.join(assets_root, "bin", "boxd-autoscaler")
+    try:
+        with open(path, "rb") as fh:
+            return b"compute.googleapis.com/compute/v1" in fh.read()
+    except OSError:
+        return False
 
 AUTOSCALER_PAUSED = "autoscaler_paused_by_apply"
 
 def check_pool_removed(cfg) -> None:
     """[[worker_pools]] is gone from cluster.toml: terraform is about to delete
-    the launch template, the roles and the worker subnets, so no pool
-    instance may be left running on them."""
-    from . import aws_pool
-    if left := aws_pool.instances(cfg):
+    the launch template, the roles and the worker subnets (on GCP the
+    autoscaler's grants), so no pool instance may be left running on them."""
+    if left := worker_pools.backend(cfg).instances(cfg):
         raise InstallError(
             f"[[worker_pools]] was removed, but {len(left)} pool instance(s) still exist "
             f"({', '.join(i['id'] for i in left[:5])}{', ...' if len(left) > 5 else ''}): put "
@@ -706,28 +767,34 @@ def pause_for_upgrade(cfg, state, p: dict) -> bool:
     to the pool, or the last apply stopped before recording it, and some
     worker runs or starts); if so, the autoscaler is paused, and the pause
     recorded as apply's."""
-    from . import aws_pool
+    backend = worker_pools.backend(cfg)
     rec = state.worker_pools().get(p["name"], {})
     if rec.get("release") == cfg.assets_version and not bundle_changes(state, cfg):
         return False
+    # A GCP pool that never finished an apply has no instances, and its project
+    # may not have the Compute API on yet (terraform turns it on).
+    if cfg.cloud_name == "gcp" and not rec.get("release") and not state.data.get(
+            AUTOSCALER_PAUSED):
+        return False
     if not state.data.get(AUTOSCALER_PAUSED):
-        if not aws_pool.instances(cfg, p["name"], states="pending,running"):
+        if not backend.instances(cfg, p["name"], states="pending,running"):
             return False
         pause_autoscaler(cfg, state)
     return True
 
 def upgrade_pool_workers(cfg, args, state, assets_root: str) -> None:
-    """Install this release on the pool's running workers, in place (SSM),
-    before the converge. The autoscaler is paused meanwhile, so it neither
-    launches a worker from the old spec nor drains one being upgraded;
-    finish_pools resumes it. Done when the release is new to the pool, and
-    again after an apply that stopped before recording it."""
-    from . import aws_pool
+    """Install this release on the pool's running workers, in place (SSM on
+    AWS, ssh through the first control on GCP), before the converge. The
+    autoscaler is paused meanwhile, so it neither launches a worker from the
+    old spec nor drains one being upgraded; finish_pools resumes it. Done when
+    the release is new to the pool, and again after an apply that stopped
+    before recording it."""
     p = worker_pools.pool(cfg)
     if p is None or not pause_for_upgrade(cfg, state, p):
         return
-    payload = aws_pool.upload_payload(cfg, assets_root, args.out_dir)
-    aws_pool.upgrade_workers(cfg, payload, p["name"])
+    backend = worker_pools.backend(cfg)
+    payload = backend.upload_payload(cfg, assets_root, args.out_dir)
+    backend.upgrade_workers(cfg, payload, p["name"])
 
 def autoscaler_paused(status: str) -> bool:
     """`boxd-ctl autoscaler status` says the autoscaler is paused."""
@@ -735,14 +802,22 @@ def autoscaler_paused(status: str) -> bool:
     return re.search(r"^Paused:\s+yes\s*$", status, re.M) is not None
 
 def finish_pools(cfg, state, r, tf_out: dict, assets_root: str) -> list[str]:
-    """Phase 5 for [[worker_pools]]: the spec new workers boot from (SSM),
-    the pool's spec in the cluster (`autoscaler set-spec`), the switches, and
-    the old specs pruned. Returns notes for the end of the apply."""
-    from . import ami, aws_pool
+    """Phase 5 for [[worker_pools]]: the spec new workers boot from (SSM on
+    AWS, Secret Manager on GCP), the pool's spec in the cluster (`autoscaler
+    set-spec`, which names the launch template version or, on GCP, the
+    instance template), the switches, and the old specs, images and templates
+    pruned. Returns notes for the end of the apply."""
     p = worker_pools.pool(cfg)
     if p is None:
         return []
-    lt = (tf_out.get("worker_pools") or {}).get(p["name"])
+    backend, images = worker_pools.backend(cfg), worker_pools.images(cfg)
+    gcp = cfg.cloud_name == "gcp"
+    if gcp:
+        rec = state.worker_pools().get(p["name"], {})
+        lt = ({"image": rec["image"], "launch_template_version": rec["template"]}
+              if rec.get("template") and rec.get("image") else None)
+    else:
+        lt = (tf_out.get("worker_pools") or {}).get(p["name"])
     if not lt:
         raise InstallError(f"terraform has no launch template for pool {p['name']!r} (no "
                            "worker image recorded): apply again")
@@ -750,7 +825,7 @@ def finish_pools(cfg, state, r, tf_out: dict, assets_root: str) -> list[str]:
     values = worker_pools.spec_values(r, p)
     bhash = worker_pools.bootstrap_hash(values, p, lt["image"])
     ihash = worker_pools.infra_spec_hash(p, kernel)
-    aws_pool.publish_spec(cfg, bhash, values)
+    backend.publish_spec(cfg, bhash, values)
     # Resource reports drive the autoscaler's view of each worker's room.
     cluster.ctl(cfg, "placement reports on")
     cluster.ctl(cfg, "autoscaler set-spec "
@@ -758,30 +833,47 @@ def finish_pools(cfg, state, r, tf_out: dict, assets_root: str) -> list[str]:
     cluster.ctl(cfg, "autoscaler enable")
     rec = state.worker_pools().setdefault(p["name"], {})
     resume_autoscaler(cfg, state)
-    aws_pool.prune_specs(cfg, {bhash}, aws_pool.hashes_in_use(cfg))
-    # Old worker images: housekeeping, so a failure only warns (the next apply tries again).
+    backend.prune_specs(cfg, {bhash}, backend.hashes_in_use(cfg))
+    # Old worker images (and on GCP templates): housekeeping, so a failure only
+    # warns (the next apply tries again).
     try:
-        in_use = {i.get("image", "") for i in aws_pool.instances(cfg)} - {""}
-        ami.prune(cfg, lt["image"], in_use)
+        if gcp:
+            from . import gcp_pool
+            in_use = gcp_pool.images_in_use(cfg)
+        else:
+            in_use = {i.get("image", "") for i in backend.instances(cfg)} - {""}
+        images.prune(cfg, lt["image"], in_use)
+        if gcp:
+            gcp_pool.prune_templates(cfg, p["name"], lt["launch_template_version"])
     except InstallError as e:
         log(f"worker pools: old worker images not deleted this time ({e})")
     notes = []
     old_infra = rec.get("infra_spec_hash")
-    if old_infra and old_infra != ihash and aws_pool.instances(cfg, p["name"], states="running"):
+    if old_infra and old_infra != ihash and backend.instances(cfg, p["name"], states="running"):
         notes.append(f"Worker pool {p['name']}: its workers run an older host kernel, machine "
                      "type or disk layout than new ones get. To replace them one at a time, "
                      f"machines moving off first: boxd-ctl autoscaler roll {p['name']}")
-    closed = {s["availability_zone"] for s in clouds.CLOUDS["aws"].worker_subnets(cfg.cloud)
-              if not s["launch"]}
-    if left := aws_pool.in_zones(cfg, closed) if closed else []:
-        notes.append(f"Worker pool {p['name']}: still in a worker subnet with "
-                     f"launch = false: {', '.join(map(_who, left))}. To empty it, machines "
-                     "moving off first: boxd-ctl autoscaler drain <worker>")
+    if gcp:
+        zones = set(worker_pools.worker_zones(cfg.doc))
+        left = [i for i in backend.in_zones(
+            cfg, {i["zone"] for i in backend.instances(cfg)} - zones)]
+        if left:
+            notes.append(f"Worker pool {p['name']}: still in a zone [gcp] worker_zones no "
+                         f"longer lists: {', '.join(map(_who, left))}. To empty it, machines "
+                         "moving off first: boxd-ctl autoscaler drain <worker>")
+    else:
+        closed = {s["availability_zone"] for s in
+                  clouds.CLOUDS["aws"].worker_subnets(cfg.cloud) if not s["launch"]}
+        if left := backend.in_zones(cfg, closed) if closed else []:
+            notes.append(f"Worker pool {p['name']}: still in a worker subnet with "
+                         f"launch = false: {', '.join(map(_who, left))}. To empty it, machines "
+                         "moving off first: boxd-ctl autoscaler drain <worker>")
     rec.update({"bootstrap_hash": bhash, "infra_spec_hash": ihash,
                 "release": cfg.assets_version,
                 "launch_template_version": str(lt["launch_template_version"])})
     state.save()
-    log(f"worker pools: {p['name']} on spec {bhash} (infra {ihash}, launch template version "
+    log(f"worker pools: {p['name']} on spec {bhash} (infra {ihash}, "
+        f"{'instance template' if gcp else 'launch template version'} "
         f"{lt['launch_template_version']}), {p['min_nodes']} to {p['max_nodes']} workers")
     return notes
 
@@ -815,6 +907,31 @@ def check_network_mode(cfg, state) -> None:
             "mode only changes on a cluster without machines: remove them (`boxd-ctl vm list`), "
             "or put mode back")
     log(f'network: switching {where} to mode = "{want}" (no machines on the cluster)')
+
+def network_mode_change(cfg, state) -> str | None:
+    """The mode the last apply installed, when cluster.toml now asks for
+    another one (None: no change, or a cluster that has never applied). A
+    state from before the installer recorded it counts as a change: only the
+    workers can say then."""
+    if not state.data.get("applied_assets"):
+        return None
+    recorded = state.data.get("network_mode")
+    return None if recorded == cfg.network_mode else (recorded or "unrecorded")
+
+def check_network_mode_before_terraform(cfg, state) -> None:
+    """check_network_mode, ahead of terraform, when the mode looks changed
+    (network_mode_change): the workers' configs and the machine count over
+    ssh. An apply that keeps the mode makes no connection here, and phase 4
+    checks again (a cluster switched by hand). Not cluster.preflight: it
+    waits for every node in cluster.toml, and a node this edit adds has no
+    instance yet; deployed_network_modes leaves out a worker it can't read."""
+    if not clouds.provisions(cfg) or clouds.kubernetes(cfg) \
+            or network_mode_change(cfg, state) is None:
+        return
+    clouds.get(cfg).preflight(cfg)
+    tf.init(cfg)
+    cluster.set_tf_outputs(tf.read_outputs(cfg, state))
+    check_network_mode(cfg, state)
 
 def ensure_egress_ca(cfg, state) -> None:
     """One egress CA for the cluster, in state, before the render ships it to

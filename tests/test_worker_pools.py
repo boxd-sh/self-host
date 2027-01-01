@@ -57,10 +57,13 @@ class Validation(unittest.TestCase):
     def test_with_a_static_worker_too(self):
         self.assertEqual(errors(pool_doc(static_worker=True)), "")
 
-    def test_aws_only(self):
-        errs = []
-        worker_pools.validate(pool_doc(), errs, "gcp", None)
-        self.assertIn("[[worker_pools]] is only supported on [aws] (instances), for now", errs)
+    def test_aws_and_gcp_instances_only(self):
+        want = ("[[worker_pools]] is only supported on [aws] and [gcp] (instances, not [gke] or "
+                "[metal]), for now")
+        for cloud, target in (("metal", None), ("gcp", "gke")):
+            errs = []
+            worker_pools.validate(pool_doc(), errs, cloud, target)
+            self.assertIn(want, errs)
 
     def test_exactly_one_pool(self):
         doc = pool_doc()

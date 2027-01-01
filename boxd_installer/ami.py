@@ -31,9 +31,9 @@ BUILD_TIMEOUT_SECS = 3600
 ROLE_TAG = "worker"
 
 
-def build_inputs_hash(root: str = ROOT) -> str:
+def build_inputs_hash(root: str = ROOT, inputs: tuple[str, ...] = BUILD_INPUTS) -> str:
     h = hashlib.sha256()
-    for top in BUILD_INPUTS:
+    for top in inputs:
         base = os.path.join(root, top)
         paths = [base] if os.path.isfile(base) else sorted(
             os.path.join(d, f) for d, dirs, files in os.walk(base)

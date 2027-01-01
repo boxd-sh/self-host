@@ -58,7 +58,8 @@ class Plan(unittest.TestCase):
             if plan_gke:
                 plan_gke()
         cc = mock.Mock(plan_json=mock.Mock(return_value={}),
-                       replaced_nodes=mock.Mock(return_value=list(replaced)))
+                       replaced_nodes=mock.Mock(return_value=list(replaced)),
+                       account_change_warning=mock.Mock(return_value=None))
         err = io.StringIO()
         with mock.patch.multiple(apply.remote_state, pull=pull,
                                  push=mock.Mock(side_effect=AssertionError("pushed")),

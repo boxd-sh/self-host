@@ -31,6 +31,14 @@ BUCKET_OPEN_TIMEOUT = 120
 OPEN_LINE = "storage engine: the bucket is open"
 OFF_LINE = "storage engine: bucket mode is off on this worker"
 FILE_ONLY_LINE = "built without the `bucket` feature"
+# A refusal of the bucket's account (object_store's 403/401 texts, GCS's own). On GCP the apply
+# that grants the account the bucket (the storage account's, or [gcp] storage_key_file's) can
+# start the worker before the grant reaches GCS (IAM: up to ~7 min), and boxd-worker tries its
+# bucket once: apply restarts it until the grant works (machines run on through a restart).
+PERMISSION_REFUSED = ("lacked the necessary privileges", "lacked valid authentication",
+                      "403 Forbidden", "Permission '", "does not have storage.")
+PERMISSION_WAIT = 600
+PERMISSION_RESTART_EVERY = 60
 
 class Context:
     """What apply learned before terraform: whether the guard is engaged, and
@@ -170,11 +178,24 @@ def wait_bucket_open(cfg, timeout: int = BUCKET_OPEN_TIMEOUT) -> None:
         return
     for node in cfg.nodes_with("worker"):
         deadline = time.time() + timeout
+        grant_deadline = time.time() + PERMISSION_WAIT
+        restarted = None
         while True:
             line = cluster.worker_bucket_line(cfg, node)
             if OPEN_LINE in line:
                 log(f"{node.name}: the storage engine's bucket is open")
                 break
+            if OFF_LINE in line and cfg.cloud_name == "gcp" \
+                    and any(m in line for m in PERMISSION_REFUSED) \
+                    and time.time() < grant_deadline:
+                if restarted is None or time.time() - restarted >= PERMISSION_RESTART_EVERY:
+                    log(f"{node.name}: its bucket refused the account, likely a grant still "
+                        "reaching Cloud Storage: restarting boxd-worker to try again")
+                    cluster.restart_worker(cfg, node)
+                    restarted = time.time()
+                    deadline = max(deadline, restarted + timeout)
+                time.sleep(5)
+                continue
             if OFF_LINE in line:
                 raise InstallError(f"{node.name} could not open the storage engine's bucket:\n"
                                    f"  {line.strip()[-600:]}\nCheck the bucket and its "
@@ -311,11 +332,18 @@ def template_storage(cfg) -> str:
 # Resources a failed destroy may leave behind on purpose: buckets with
 # objects in them (force_destroy = false).
 KEPT_BUCKET_TYPES = ("aws_s3_bucket", "aws_s3_directory_bucket", "google_storage_bucket")
+# What a kept bucket keeps in state with it: terraform destroys a resource only
+# after everything that depends on it, and GCP's buckets depend on the project
+# services (depends_on). Their destroy does nothing (disable_on_destroy =
+# false, a test holds every one to it), so leaving them is leaving nothing.
+KEPT_WITH_A_BUCKET_TYPES = ("google_project_service",)
 
 def kept_buckets(state_list: list[str]) -> list[str] | None:
     """The bucket addresses left in terraform state after a failed destroy,
     or None when anything else is left (then the failure is real)."""
     left = [a for a in state_list if a and not a.startswith("data.")]
-    if not left or any(a.split(".")[0] not in KEPT_BUCKET_TYPES for a in left):
+    buckets = [a for a in left if a.split(".")[0] in KEPT_BUCKET_TYPES]
+    if not buckets or any(a.split(".")[0] not in KEPT_BUCKET_TYPES + KEPT_WITH_A_BUCKET_TYPES
+                          for a in left):
         return None
-    return left
+    return buckets

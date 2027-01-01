@@ -18,7 +18,35 @@ variable "nodes" {
     nested_virt  = bool
     data_disk_gb = optional(number)
     boot_disk_gb = number
+    # [[nodes]] min_cpu_platform, e.g. "Intel Ice Lake" (null: any).
+    min_cpu_platform = optional(string)
   }))
+}
+
+# [[worker_pools]] in cluster.toml: autoscaling.tf.
+variable "worker_pools_on" {
+  type    = bool
+  default = false
+}
+
+# [gcp] autoscaler_key_file's service account ("serviceAccount:<email>"), or
+# "": terraform makes the autoscaler's account and attaches it to the controls.
+variable "autoscaler_member" {
+  type    = string
+  default = ""
+}
+
+# [gcp] storage_key_file's service account ("serviceAccount:<email>"), or "":
+# the static workers run as the storage engine's account (attached).
+variable "storage_key_member" {
+  type    = string
+  default = ""
+}
+
+# [gcp] state_bucket: the pool's workers read their release payload there.
+variable "state_bucket" {
+  type    = string
+  default = ""
 }
 
 variable "mtu" {

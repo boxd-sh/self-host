@@ -43,6 +43,33 @@ def replaced_nodes(plan: dict) -> list[str]:
             out.append(rc["index"])
     return sorted(out)
 
+def account_changes(plan: dict) -> list[str]:
+    """Node names whose Compute Engine instance the plan updates in place with
+    another service account: Compute Engine changes one only on a stopped
+    instance, so terraform stops and starts it (allow_stopping_for_update),
+    all such nodes at once."""
+    out = []
+    for rc in plan.get("resource_changes", []):
+        change = rc.get("change", {})
+        if rc.get("type") != "google_compute_instance" or rc.get("name") != "node" \
+                or change.get("actions") != ["update"]:
+            continue
+        before = (change.get("before") or {}).get("service_account")
+        after = (change.get("after") or {}).get("service_account")
+        unknown = (change.get("after_unknown") or {}).get("service_account")
+        if before != after or (unknown and unknown is not False):
+            out.append(rc["index"])
+    return sorted(out)
+
+def account_change_warning(plan: dict) -> str | None:
+    if names := account_changes(plan):
+        return (f"this changes the service account of {', '.join(names)}: Compute Engine "
+                "changes it only while an instance is stopped, so terraform stops and starts "
+                "them, all at once ([gcp] storage_key_file avoids it for workers when the "
+                "storage engine first goes on, autoscaler_key_file for the control nodes with "
+                "[[worker_pools]])")
+    return None
+
 def save(cfg, state, plan: dict) -> None:
     """Archive the control dir of every control node the plan replaces."""
     control = {n.name: n for n in cfg.nodes_with("control")}

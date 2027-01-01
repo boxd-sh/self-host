@@ -1,0 +1,120 @@
+#!/usr/bin/python3 -I
+"""boxd-gcp: the Google Cloud reads a [[worker_pools]] worker makes, as its
+instance's service account and with nothing but Python's standard library
+(no gcloud in the image).
+
+  boxd-gcp metadata <path>
+      A metadata server value, e.g. instance/attributes/boxd-bootstrap-hash.
+  boxd-gcp secret-get <secret id> <out dir>
+      The secret's latest version (a JSON object, name -> value, as the
+      installer writes a worker spec): one file per name in <out dir>, mode 0600.
+  boxd-gcp gcs-get <bucket> <object> <out file>
+      One object, written atomically, mode 0600.
+
+The token, the project and the instance's identity come from the metadata
+server.
+"""
+import base64
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+METADATA = "http://169.254.169.254/computeMetadata/v1"
+
+
+def metadata(path: str) -> str:
+    """One metadata value; retried, since the server can be slow right after boot."""
+    last = None
+    for _ in range(30):
+        try:
+            req = urllib.request.Request(f"{METADATA}/{path}",
+                                         headers={"Metadata-Flavor": "Google"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.read().decode()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise SystemExit(f"boxd-gcp: no metadata at {path}")
+            last = e
+        except (urllib.error.URLError, OSError) as e:
+            last = e
+        time.sleep(2)
+    raise SystemExit(f"boxd-gcp: metadata {path}: {last}")
+
+
+def _token() -> str:
+    return json.loads(metadata("instance/service-accounts/default/token"))["access_token"]
+
+
+def _get(url: str, what: str) -> bytes:
+    last = None
+    for attempt in range(5):
+        try:
+            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {_token()}"})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")[:500]
+            # IAM granted moments ago can take a minute to apply; 5xx are retried too.
+            if e.code in (403, 429) or e.code >= 500:
+                last = f"{e.code} {body}"
+                time.sleep(5 * (attempt + 1))
+                continue
+            raise SystemExit(f"boxd-gcp: {what}: {e.code} {body}")
+        except (urllib.error.URLError, OSError) as e:
+            last = e
+            time.sleep(5 * (attempt + 1))
+    raise SystemExit(f"boxd-gcp: {what}: {last}")
+
+
+def _write(path: str, data: bytes) -> None:
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+
+
+def secret_get(secret: str, out_dir: str) -> int:
+    project = metadata("project/project-id").strip()
+    url = (f"https://secretmanager.googleapis.com/v1/projects/{project}/secrets/"
+           f"{urllib.parse.quote(secret, safe='')}/versions/latest:access")
+    out = json.loads(_get(url, f"secret {secret}"))
+    values = json.loads(base64.b64decode(out["payload"]["data"]))
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    n = 0
+    for name, value in values.items():
+        if not name or "/" in name or name.startswith("."):
+            continue
+        _write(os.path.join(out_dir, name), value.encode())
+        n += 1
+    print(f"boxd-gcp: {n} value(s) from secret {secret}")
+    return 0 if n else 1
+
+
+def gcs_get(bucket: str, key: str, out: str) -> int:
+    url = (f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(bucket, safe='')}"
+           f"/o/{urllib.parse.quote(key, safe='')}?alt=media")
+    data = _get(url, f"gs://{bucket}/{key}")
+    _write(out, data)
+    print(f"boxd-gcp: {len(data)} bytes from gs://{bucket}/{key}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) == 3 and argv[0] == "secret-get":
+        return secret_get(argv[1], argv[2])
+    if len(argv) == 4 and argv[0] == "gcs-get":
+        return gcs_get(argv[1], argv[2], argv[3])
+    if len(argv) == 2 and argv[0] == "metadata":
+        print(metadata(argv[1]))
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

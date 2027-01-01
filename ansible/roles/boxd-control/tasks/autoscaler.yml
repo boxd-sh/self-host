@@ -1,6 +1,8 @@
 # boxd-autoscaler ([[worker_pools]]): beside each control, acting only while
 # its control leads. It reads /etc/boxd/autoscaler.toml (render.py), talks to
-# control over its socket and to EC2 with the control's instance profile.
+# control over its socket and to the cloud: EC2 with the control's instance
+# profile, Compute Engine with the control's service account or [gcp]
+# autoscaler_key_file (/etc/boxd/autoscaler-gcp.json).
 # Without a pool (or before terraform has the pool's launch template) it is
 # stopped and disabled, and its files stay.
 - name: Check the release has boxd-autoscaler
@@ -39,6 +41,22 @@
         mode: "0600"
       register: boxd_autoscaler_config
 
+    - name: Copy the autoscaler's Compute Engine key
+      copy:
+        src: "{{ boxd_config_local_dir }}/{{ inventory_hostname }}/autoscaler-gcp.json"
+        dest: "{{ boxd_config_dir }}/autoscaler-gcp.json"
+        owner: "{{ boxd_user }}"
+        group: "{{ boxd_group }}"
+        mode: "0600"
+      register: boxd_autoscaler_key
+      when: boxd_autoscaler_gcp_key | default(false) | bool
+
+    - name: Remove an autoscaler key no longer configured
+      file:
+        path: "{{ boxd_config_dir }}/autoscaler-gcp.json"
+        state: absent
+      when: not (boxd_autoscaler_gcp_key | default(false) | bool)
+
     # SIGTERM lets it finish the pass in flight (one EC2 call at most), so
     # a restart never leaves a launch half recorded.
     - name: Install the boxd-autoscaler unit
@@ -50,10 +68,12 @@
           Wants=network-online.target boxd-control.service
           [Service]
           Environment=RUST_LOG=info NO_COLOR=1
+          {% if (boxd_autoscaler_cloud | default('aws')) == 'aws' %}
           # Credentials come from the instance role only. The AWS SDK reads
           # these empty files instead of ~/.aws, which the service user can't
           # read (a warning at each start).
           Environment=AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
+          {% endif %}
           ExecStart=/usr/local/bin/boxd-autoscaler --config {{ boxd_config_dir }}/autoscaler.toml
           User={{ boxd_user }}
           Group={{ boxd_group }}
@@ -75,7 +95,7 @@
       systemd:
         name: boxd-autoscaler
         enabled: true
-        state: "{{ 'restarted' if (boxd_autoscaler_copied is changed or boxd_autoscaler_config is changed or boxd_autoscaler_unit is changed) else 'started' }}"
+        state: "{{ 'restarted' if (boxd_autoscaler_copied is changed or boxd_autoscaler_config is changed or boxd_autoscaler_unit is changed or boxd_autoscaler_key is changed) else 'started' }}"
         daemon_reload: true
 
 - name: Look for a boxd-autoscaler unit (no pool)

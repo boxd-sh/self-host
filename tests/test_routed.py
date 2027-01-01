@@ -161,6 +161,60 @@ class Allocate(unittest.TestCase):
         self.assertEqual(st.data["vnis"], {})
         self.assertEqual(st.data["bridge_indexes"], {})
 
+class SwitchGuardBeforeTerraform(unittest.TestCase):
+    """The guard runs ahead of terraform when cluster.toml asks for another
+    mode than the last apply recorded, and makes no connection otherwise."""
+    def setUp(self):
+        d = tempfile.mkdtemp(prefix="routed-early-")
+        self.addCleanup(shutil.rmtree, d)
+        self.state = State(d)
+        self.state.data["applied_assets"] = {"sha": "x"}
+        self.cfg = config.Config(routed_doc())
+
+    def run_early(self):
+        calls = []
+        cloud = mock.Mock(preflight=lambda cfg: calls.append("auth"))
+        with mock.patch.object(apply.clouds, "provisions", return_value=True), \
+                mock.patch.object(apply.clouds, "kubernetes", return_value=False), \
+                mock.patch.object(apply.clouds, "get", return_value=cloud), \
+                mock.patch.object(apply.tf, "init", lambda cfg: calls.append("init")), \
+                mock.patch.object(apply.tf, "read_outputs",
+                                  lambda cfg, st: calls.append("outputs") or {}), \
+                mock.patch.object(apply.cluster, "set_tf_outputs", lambda out: None), \
+                mock.patch.object(apply, "check_network_mode",
+                                  lambda cfg, st: calls.append("check")):
+            apply.check_network_mode_before_terraform(self.cfg, self.state)
+        return calls
+
+    def test_same_recorded_mode_connects_to_nothing(self):
+        self.state.data["network_mode"] = "routed"
+        self.assertEqual(apply.network_mode_change(self.cfg, self.state), None)
+        self.assertEqual(self.run_early(), [])
+
+    def test_another_recorded_mode_checks_before_terraform(self):
+        self.state.data["network_mode"] = "bridge"
+        self.assertEqual(apply.network_mode_change(self.cfg, self.state), "bridge")
+        self.assertEqual(self.run_early(), ["auth", "init", "outputs", "check"])
+
+    def test_no_record_checks_too(self):
+        self.assertEqual(apply.network_mode_change(self.cfg, self.state), "unrecorded")
+        self.assertEqual(self.run_early()[-1], "check")
+
+    def test_a_cluster_that_never_applied_is_not_asked(self):
+        self.state.data.pop("applied_assets")
+        self.assertEqual(apply.network_mode_change(self.cfg, self.state), None)
+        self.assertEqual(self.run_early(), [])
+
+    def test_infrastructure_refuses_before_terraform(self):
+        self.state.data["network_mode"] = "bridge"
+        with mock.patch.object(apply, "check_network_mode_before_terraform",
+                               side_effect=InstallError("refused")), \
+                mock.patch.object(apply, "_plan_instances",
+                                  side_effect=AssertionError("terraform ran")):
+            with self.assertRaisesRegex(InstallError, "refused"):
+                apply._infrastructure(self.cfg, mock.Mock(out_dir="x"), self.state, [], "")
+
+
 class SwitchGuard(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp(prefix="routed-guard-")

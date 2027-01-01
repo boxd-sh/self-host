@@ -219,8 +219,9 @@ def terminate_all(cfg, yes: bool) -> int:
 
 # ---- the worker payload ------------------------------------------------------------------
 
-def payload_files(assets_root: str) -> dict[str, str]:
-    """The payload's members (path in the tarball -> source file)."""
+def payload_files(assets_root: str, scripts: dict[str, str] | None = None) -> dict[str, str]:
+    """The payload's members (path in the tarball -> source file). `scripts`:
+    the cloud's own boot scripts and upgrade.sh (gcp_pool), in place of AWS's."""
     b = os.path.join(assets_root, "bin")
     files = {}
     for name in ("boxd-worker", "boxd-vmm", "boxd-vmm-pool", "boxd-vmexec", "boxd-relay"):
@@ -237,9 +238,12 @@ def payload_files(assets_root: str) -> dict[str, str]:
         files["seed/automations-registry.tar.gz"] = reg
     files["seed/sdk/xclip-shim"] = os.path.join(ROLE_FILES, "xclip-shim.sh")
     files["sbin/boxd-guest-fw"] = os.path.join(ROLE_FILES, "boxd-guest-fw.sh")
-    for name in ("boxd-aws", "boxd-worker-seed", "boxd-worker-bootstrap"):
-        files[f"sbin/{name}"] = os.path.join(IMAGE_FILES, name)
-    files["upgrade.sh"] = os.path.join(IMAGE_FILES, "upgrade.sh")
+    if scripts is None:
+        for name in ("boxd-aws", "boxd-worker-seed", "boxd-worker-bootstrap"):
+            files[f"sbin/{name}"] = os.path.join(IMAGE_FILES, name)
+        files["upgrade.sh"] = os.path.join(IMAGE_FILES, "upgrade.sh")
+    else:
+        files.update(scripts)
     for need in ("bin/boxd-worker", "bin/boxd-vmm", "seed/vmlinux", "seed/initrd.img"):
         if need not in files:
             raise InstallError(f"the release has no {need.split('/', 1)[1]} for the worker payload")
@@ -254,11 +258,12 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def build_payload(assets_root: str, out: str) -> tuple[str, dict[str, str]]:
+def build_payload(assets_root: str, out: str,
+                  files: dict[str, str] | None = None) -> tuple[str, dict[str, str]]:
     """The payload tarball at `out`, byte for byte the same for the same
     files (no times, owners or order of its own); its sha256 and each
     member's."""
-    files = payload_files(assets_root)
+    files = payload_files(assets_root) if files is None else files
     sums = {name: _sha256(src) for name, src in files.items()}
     manifest = "".join(f"{sums[n]}  {n}\n" for n in sorted(sums)).encode()
     with open(out, "wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as gz, \
