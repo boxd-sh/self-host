@@ -2242,7 +2242,12 @@ release with the GC; an older one makes `apply` stop with a message.
      (0600), named by its `bucket.toml`. Pool workers run as the storage
      account either way (their template names it: no stop). Switching an
      existing cluster from the attached account to a key detaches it, which
-     stops the workers too; `plan` says so.
+     stops the workers too; `plan` says so. The key reaches them only after
+     that, so for the rest of that `apply` (about 3 minutes on the GCP
+     harness) they run without the bucket: their machines boot cold from their
+     local disks, and nothing new that needs the bucket is placed there. Drain
+     the static workers into a worker pool first (`boxd-ctl node drain`) to
+     keep their machines running through it.
 3. Every worker gets `[storage_engine]` in `worker.toml` and the bucket's
    details in `/etc/boxd/bucket.toml` (mode 0600, owned by `boxd`); control,
    proxy and console nodes get neither. Each cluster's objects live under its
